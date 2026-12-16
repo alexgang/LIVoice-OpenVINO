@@ -10,7 +10,9 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 New-Item -ItemType Directory -Force -Path results | Out-Null
-if ($Proxy) { $env:HTTPS_PROXY = $Proxy; $env:HTTP_PROXY = $Proxy }
+# 显式指定 PyPI + 代理：本机 pip.ini 若指向失效镜像/代理（如 proxy-igk）也不受影响
+$PipArgs = @("--index-url", "https://pypi.org/simple")
+if ($Proxy) { $env:HTTPS_PROXY = $Proxy; $env:HTTP_PROXY = $Proxy; $PipArgs += @("--proxy", $Proxy) }
 # NO_PROXY 要保留本机/内网，否则会吃掉本地流（见 intel 代理坑）
 $env:NO_PROXY = "localhost,127.0.0.1,.intel.com"
 
@@ -28,25 +30,25 @@ Get-Content (Join-Path $Up "requirements.txt") | Where-Object { $_ -notmatch "^\
 function New-Venv($name) {
     if (-not (Test-Path $name)) { & $py[0] $py[1] -m venv $name }
     $exe = Join-Path $Root "$name\Scripts\python.exe"
-    & $exe -m pip install -q --upgrade pip
+    & $exe -m pip install -q @PipArgs --upgrade pip
     return $exe
 }
 
 if ($Only -ne "rt") {
     Write-Host "== .venv_export（导出/量化/CPU 参考）"
     $e = New-Venv ".venv_export"
-    & $e -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx
-    & $e -m pip install -q -r $UpReq
-    & $e -m pip install -q openvino==2026.5.0 nncf pytest
+    & $e -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx @(if ($Proxy) { @("--proxy", $Proxy) })
+    & $e -m pip install -q @PipArgs -r $UpReq
+    & $e -m pip install -q @PipArgs openvino==2026.5.0 nncf pytest
     & $e -m pip freeze | Set-Content results\liv001_pip_export.txt -Encoding utf8
     & $e -c "import torch,transformers,openvino,nncf;print('export OK torch',torch.__version__,'tf',transformers.__version__,'ov',openvino.__version__,'nncf',nncf.__version__)"
 }
 if ($Only -ne "export") {
     Write-Host "== .venv_rt（运行时：OV + CPU torch 作胶水）"
     $r = New-Venv ".venv_rt"
-    & $r -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx
-    & $r -m pip install -q -r $UpReq
-    & $r -m pip install -q openvino==2026.5.0 openvino-tokenizers==2026.5.0.0 openvino-genai==2026.5.0.0 aiohttp==3.14.3 psutil pytest
+    & $r -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx @(if ($Proxy) { @("--proxy", $Proxy) })
+    & $r -m pip install -q @PipArgs -r $UpReq
+    & $r -m pip install -q @PipArgs openvino==2026.5.0 openvino-tokenizers==2026.5.0.0 openvino-genai==2026.5.0.0 aiohttp==3.14.3 psutil pytest
     & $r -m pip freeze | Set-Content results\liv001_pip_rt.txt -Encoding utf8
     & $r -c "import openvino as ov;c=ov.Core();print('rt OK ov',ov.__version__,'devices',c.available_devices);[print(' ',d,c.get_property(d,'FULL_DEVICE_NAME')) for d in c.available_devices]"
 }

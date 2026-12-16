@@ -1,9 +1,9 @@
+*.pyc
+.lease*
 .venv*/
-models/
+__pycache__/
+dist/
 ir/
+models/
 results/
 status_local/
-dist/
-.lease*
-__pycache__/
-*.pyc

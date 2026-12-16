@@ -1,0 +1,123 @@
+"""Export the LIVoice Thinker (Qwen3.5 text tower) to static-length stateless OpenVINO IRs (LIV-003).
+
+CLI (A machine, .venv_export):
+    python -m export.export_thinker --model_dir models/LIVoice-Simul-4B --out ir/thinker/fp16 \
+        --lens 1 10 --max_len 2048 [--state_f16]
+Then quantize: python -m export.quantize thinker ir/thinker/fp16 ir/thinker/int4
+
+Writes thinker_meta.json, thinker_L{L}.xml/.bin, lm_head.xml/.bin. Weights are stored FP16
+(compress_to_fp16); recurrent states stay FP32. --state_f16 makes KV/conv inputs+outputs FP16.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+UPSTREAM = os.path.join(ROOT, 'third_party', 'LIVoice-Simul')
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from export.thinker_step import ThinkerStepOV, LmHeadOV  # noqa: E402
+
+
+def build_meta(text_model, max_len, lens):
+    cfg = text_model.config
+    step = ThinkerStepOV(text_model, max_len)
+    lin0 = text_model.layers[step.lin_idx[0]].linear_attn if step.lin_idx else None
+    rot = text_model.rotary_emb
+    return dict(
+        max_len=int(max_len), lens=[int(x) for x in lens],
+        hidden_size=cfg.hidden_size, num_layers=len(text_model.layers),
+        full_idx=step.full_idx, lin_idx=step.lin_idx,
+        num_attention_heads=cfg.num_attention_heads, num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim, rotary_dim=int(rot.inv_freq.numel() * 2),
+        inv_freq=[float(v) for v in rot.inv_freq.float().tolist()],
+        attention_scaling=float(getattr(rot, 'attention_scaling', 1.0)),
+        conv_kernel=lin0.conv_kernel_size if lin0 else 4, conv_dim=lin0.conv_dim if lin0 else 0,
+        lin_v_heads=lin0.num_v_heads if lin0 else 0, lin_k_dim=lin0.head_k_dim if lin0 else 0,
+        lin_v_dim=lin0.head_v_dim if lin0 else 0, vocab_size=int(getattr(cfg, 'vocab_size', 0)),
+    )
+
+
+def _set_state_f16(ov_model, step):
+    """Make KV / conv tensors FP16 at the graph boundary (recurrent states stay FP32)."""
+    import openvino as ov
+    from openvino.preprocess import PrePostProcessor
+    ppp = PrePostProcessor(ov_model)
+    names_in = [n for n in step.input_names() if n.startswith(('past_k.', 'past_v.', 'conv.'))]
+    names_out = [n for n in step.output_names() if n.startswith(('new_k.', 'new_v.', 'conv_out.'))]
+    for n in names_in:
+        ppp.input(n).tensor().set_element_type(ov.Type.f16)
+    for n in names_out:
+        ppp.output(n).tensor().set_element_type(ov.Type.f16)
+    return ppp.build()
+
+
+def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, state_f16=False, log=print):
+    import openvino as ov
+    os.makedirs(out_dir, exist_ok=True)
+    text_model = text_model.float().eval()
+    step = ThinkerStepOV(text_model, max_len).eval()
+    meta = build_meta(text_model, max_len, lens)
+    meta['state_f16'] = bool(state_f16)
+    meta['input_names'], meta['output_names'] = step.input_names(), step.output_names()
+    in_names, out_names = step.input_names(), step.output_names()
+    for L in lens:
+        t0 = time.perf_counter()
+        ex = step.example_inputs(L)
+        with torch.no_grad():
+            m = ov.convert_model(step, example_input=ex)
+        for p, n in zip(m.inputs, in_names):
+            p.get_tensor().set_names({n})
+        for p, n in zip(m.outputs, out_names):
+            p.get_tensor().set_names({n})
+        m.reshape({n: ov.PartialShape(list(t.shape)) for n, t in zip(in_names, ex)})
+        if state_f16:
+            m = _set_state_f16(m, step)
+        ov.save_model(m, os.path.join(out_dir, f'thinker_L{L}.xml'), compress_to_fp16=True)
+        log(f'thinker_L{L}: {len(in_names)} inputs / {len(out_names)} outputs, {time.perf_counter() - t0:.1f}s')
+    if lm_head is not None:
+        head = LmHeadOV(lm_head.float().eval())
+        with torch.no_grad():
+            m = ov.convert_model(head, example_input=(torch.zeros(1, meta['hidden_size']),))
+        m.inputs[0].get_tensor().set_names({'hidden'})
+        m.outputs[0].get_tensor().set_names({'logits'})
+        m.reshape({'hidden': ov.PartialShape([1, meta['hidden_size']])})
+        ov.save_model(m, os.path.join(out_dir, 'lm_head.xml'), compress_to_fp16=True)
+        log('lm_head exported')
+    with open(os.path.join(out_dir, 'thinker_meta.json'), 'w', encoding='utf-8') as f:
+        json.dump(meta, f, indent=1)
+    return meta
+
+
+def load_upstream_thinker(model_dir):
+    """Load the merged checkpoint on CPU fp32 via upstream code; returns (text_model, lm_head)."""
+    if UPSTREAM not in sys.path:
+        sys.path.insert(0, UPSTREAM)
+    from inference.infer_common import load_model
+    model, _, _ = load_model(model_dir, dtype='float32')
+    return model.thinker, model.lm_head
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--model_dir', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--lens', type=int, nargs='+', default=[1, 10])
+    ap.add_argument('--max_len', type=int, default=2048)
+    ap.add_argument('--state_f16', action='store_true')
+    a = ap.parse_args()
+    t0 = time.perf_counter()
+    th, head = load_upstream_thinker(a.model_dir)
+    print(f'loaded in {time.perf_counter() - t0:.1f}s; layers={len(th.layers)}')
+    meta = export_thinker(th, head, a.out, a.lens, a.max_len, a.state_f16)
+    print(json.dumps({k: v for k, v in meta.items() if k != 'inv_freq'}, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()
