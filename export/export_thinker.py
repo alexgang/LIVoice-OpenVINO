@@ -44,6 +44,23 @@ def build_meta(text_model, max_len, lens):
     )
 
 
+def _boundary_f32(ov_model):
+    """bf16/f16-traced graphs: present every floating input/output as f32 (numpy/NPU friendly)."""
+    import openvino as ov
+    from openvino.preprocess import PrePostProcessor
+    low = (ov.Type.bf16, ov.Type.f16)
+    ins = [p.get_any_name() for p in ov_model.inputs if p.get_element_type() in low]
+    outs = [p.get_any_name() for p in ov_model.outputs if p.get_element_type() in low]
+    if not ins and not outs:
+        return ov_model
+    ppp = PrePostProcessor(ov_model)
+    for n in ins:
+        ppp.input(n).tensor().set_element_type(ov.Type.f32)
+    for n in outs:
+        ppp.output(n).tensor().set_element_type(ov.Type.f32)
+    return ppp.build()
+
+
 def _set_state_f16(ov_model, step):
     """Make KV / conv tensors FP16 at the graph boundary (recurrent states stay FP32)."""
     import openvino as ov
@@ -58,10 +75,11 @@ def _set_state_f16(ov_model, step):
     return ppp.build()
 
 
-def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, state_f16=False, log=print):
+def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, state_f16=False, log=print,
+                   keep_dtype=False):
     import openvino as ov
     os.makedirs(out_dir, exist_ok=True)
-    text_model = text_model.float().eval()
+    text_model = (text_model if keep_dtype else text_model.float()).eval()
     step = ThinkerStepOV(text_model, max_len).eval()
     meta = build_meta(text_model, max_len, lens)
     meta['state_f16'] = bool(state_f16)
@@ -69,7 +87,7 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
     in_names, out_names = step.input_names(), step.output_names()
     for L in lens:
         t0 = time.perf_counter()
-        ex = step.example_inputs(L)
+        ex = step.example_inputs(L, dtype=next(text_model.parameters()).dtype)
         with torch.no_grad():
             m = ov.convert_model(step, example_input=ex)
         for p, n in zip(m.inputs, in_names):
@@ -77,17 +95,20 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
         for p, n in zip(m.outputs, out_names):
             p.get_tensor().set_names({n})
         m.reshape({n: ov.PartialShape(list(t.shape)) for n, t in zip(in_names, ex)})
+        m = _boundary_f32(m)
         if state_f16:
             m = _set_state_f16(m, step)
         ov.save_model(m, os.path.join(out_dir, f'thinker_L{L}.xml'), compress_to_fp16=True)
         log(f'thinker_L{L}: {len(in_names)} inputs / {len(out_names)} outputs, {time.perf_counter() - t0:.1f}s')
     if lm_head is not None:
-        head = LmHeadOV(lm_head.float().eval())
+        head = LmHeadOV((lm_head if keep_dtype else lm_head.float()).eval())
         with torch.no_grad():
-            m = ov.convert_model(head, example_input=(torch.zeros(1, meta['hidden_size']),))
+            m = ov.convert_model(head, example_input=(torch.zeros(1, meta['hidden_size'],
+                                                                  dtype=next(head.parameters()).dtype),))
         m.inputs[0].get_tensor().set_names({'hidden'})
         m.outputs[0].get_tensor().set_names({'logits'})
         m.reshape({'hidden': ov.PartialShape([1, meta['hidden_size']])})
+        m = _boundary_f32(m)
         ov.save_model(m, os.path.join(out_dir, 'lm_head.xml'), compress_to_fp16=True)
         log('lm_head exported')
     with open(os.path.join(out_dir, 'thinker_meta.json'), 'w', encoding='utf-8') as f:
@@ -95,12 +116,12 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
     return meta
 
 
-def load_upstream_thinker(model_dir):
+def load_upstream_thinker(model_dir, dtype='float32'):
     """Load the merged checkpoint on CPU fp32 via upstream code; returns (text_model, lm_head)."""
     if UPSTREAM not in sys.path:
         sys.path.insert(0, UPSTREAM)
     from inference.infer_common import load_model
-    model, _, _ = load_model(model_dir, dtype='float32')
+    model, _, _ = load_model(model_dir, dtype=dtype)
     return model.thinker, model.lm_head
 
 
@@ -111,11 +132,13 @@ def main():
     ap.add_argument('--lens', type=int, nargs='+', default=[1, 10])
     ap.add_argument('--max_len', type=int, default=2048)
     ap.add_argument('--state_f16', action='store_true')
+    ap.add_argument('--dtype', default='float32', choices=['float32', 'bfloat16'],
+                    help='bfloat16 halves export RAM (~9 GB weights instead of ~17 GB)')
     a = ap.parse_args()
     t0 = time.perf_counter()
-    th, head = load_upstream_thinker(a.model_dir)
+    th, head = load_upstream_thinker(a.model_dir, a.dtype)
     print(f'loaded in {time.perf_counter() - t0:.1f}s; layers={len(th.layers)}')
-    meta = export_thinker(th, head, a.out, a.lens, a.max_len, a.state_f16)
+    meta = export_thinker(th, head, a.out, a.lens, a.max_len, a.state_f16, keep_dtype=a.dtype != 'float32')
     print(json.dumps({k: v for k, v in meta.items() if k != 'inv_freq'}, ensure_ascii=False))
 
 
