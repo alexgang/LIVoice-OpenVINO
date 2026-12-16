@@ -16,6 +16,7 @@ from runtime.ov_thinker import OVStaticThinker, OVLmHead, compile_thinker
 from runtime.state_bank import StateBank
 
 M = 32
+ROOT_M = __import__("os").path.dirname(__import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 
 
 def tiny_model(seed=0):
