@@ -1,4 +1,4 @@
-# LIV-001：在 A 机建两个独立 venv（不碰其他线程的环境）。
+﻿# LIV-001：在 A 机建两个独立 venv（不碰其他线程的环境）。
 # 用法（PowerShell，在 livoice_ov 根目录）：
 #   powershell -ExecutionPolicy Bypass -File tools\setup_env.ps1 [-Proxy http://proxy-dmz.intel.com:912] [-Only export|rt]
 # 产物：.venv_export\  .venv_rt\  results\liv001_pip_export.txt  results\liv001_pip_rt.txt
