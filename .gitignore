@@ -2,8 +2,9 @@
 .lease*
 .venv*/
 __pycache__/
-dist/
-ir/
-models/
-results/
-status_local/
+/dist/
+/ir/
+/models/
+/results/
+/status_local/
+.pytest_cache/
