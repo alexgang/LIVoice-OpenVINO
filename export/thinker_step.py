@@ -25,9 +25,11 @@ def l2norm(x, eps=1e-6):
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + eps)
 
 
-def recurrent_delta_rule(q, k, v, g, beta, state):
+def recurrent_delta_rule(q, k, v, g, beta, state, impl='matmul'):
     """Unrolled gated delta rule, same math as transformers' torch_recurrent_gated_delta_rule
-    (use_qk_l2norm_in_kernel=True). q,k: [B,L,H,dk]; v: [B,L,H,dv]; g,beta: [B,L,H]; state: [B,H,dk,dv] fp32."""
+    (use_qk_l2norm_in_kernel=True). q,k: [B,L,H,dk]; v: [B,L,H,dv]; g,beta: [B,L,H]; state: [B,H,dk,dv] fp32.
+    impl='mul': broadcast multiply + ReduceSum (LIV-003 graphs); 'matmul': batched MatMul for the state read,
+    rank-1 update and output (LIV-004: Multiply+ReduceSum were ~50% of the GPU L10 step)."""
     out_dtype = q.dtype
     q = l2norm(q.float())
     k = l2norm(k.float())
@@ -40,17 +42,29 @@ def recurrent_delta_rule(q, k, v, g, beta, state):
     for t in range(q.shape[1]):
         s = s * g[:, t].exp()[..., None, None]
         k_t = k[:, t]                                         # [B,H,dk]
-        kv_mem = (s * k_t[..., None]).sum(dim=-2)             # [B,H,dv]
-        delta = (v[:, t] - kv_mem) * beta[:, t][..., None]
-        s = s + k_t[..., None] * delta[..., None, :]
-        outs.append((s * q[:, t][..., None]).sum(dim=-2))
+        if impl == 'mul':
+            kv_mem = (s * k_t[..., None]).sum(dim=-2)         # [B,H,dv]
+            delta = (v[:, t] - kv_mem) * beta[:, t][..., None]
+            s = s + k_t[..., None] * delta[..., None, :]
+            outs.append((s * q[:, t][..., None]).sum(dim=-2))
+        else:
+            kv_mem = torch.matmul(k_t.unsqueeze(-2), s).squeeze(-2)
+            delta = (v[:, t] - kv_mem) * beta[:, t][..., None]
+            s = s + torch.matmul(k_t.unsqueeze(-1), delta.unsqueeze(-2))
+            outs.append(torch.matmul(q[:, t].unsqueeze(-2), s).squeeze(-2))
     core = torch.stack(outs, dim=1)                           # [B,L,H,dv]
     return core.to(out_dtype), s
 
 
 class ThinkerStepOV(nn.Module):
-    def __init__(self, text_model, max_len=2048):
+    def __init__(self, text_model, max_len=2048, attn_impl='split', delta_impl='matmul'):
+        """attn_impl='concat': cat(past, new) KV + repeat_interleave for GQA + SDPA (LIV-003 graphs);
+        'split': grouped-query scores against past and new KV separately, one softmax over both, no KV
+        concat / repeat (LIV-004: Concat dominated NPU, repeat Gather ~20% of GPU L1)."""
         super().__init__()
+        if attn_impl not in ('concat', 'split') or delta_impl not in ('mul', 'matmul'):
+            raise ValueError(f'attn_impl={attn_impl} delta_impl={delta_impl}')
+        self.attn_impl, self.delta_impl = attn_impl, delta_impl
         self.m = text_model
         self.max_len = int(max_len)
         cfg = text_model.config
@@ -108,6 +122,10 @@ class ThinkerStepOV(nn.Module):
         k = a.k_norm(a.k_proj(x).view(B, L, -1, hd)).transpose(1, 2)
         v = a.v_proj(x).view(B, L, -1, hd).transpose(1, 2)
         q, k = _qn.apply_rotary_pos_emb(q, k, cos, sin)
+        if self.attn_impl == 'split':
+            o = self._attn_split(q, k, v, mask, past_k, past_v, a.scaling)
+            o = o.transpose(1, 2).reshape(B, L, -1) * torch.sigmoid(gate)
+            return a.o_proj(o), k, v
         keys = torch.cat([past_k.to(k.dtype), k], dim=2)        # [B,n_kv,M+L,hd]
         vals = torch.cat([past_v.to(v.dtype), v], dim=2)
         rep = q.shape[1] // keys.shape[1]
@@ -117,6 +135,24 @@ class ThinkerStepOV(nn.Module):
         o = F.scaled_dot_product_attention(q, keys, vals, attn_mask=mask.to(q.dtype), scale=a.scaling)
         o = o.transpose(1, 2).reshape(B, L, -1) * torch.sigmoid(gate)
         return a.o_proj(o), k, v
+
+    @staticmethod
+    def _attn_split(q, k, v, mask, past_k, past_v, scale):
+        """q [B,Hq,L,hd], k/v [B,Hkv,L,hd], past [B,Hkv,M,hd], mask [1,1,L,M+L] additive -> [B,Hq,L,hd]."""
+        B, Hq, L, hd = q.shape
+        Hkv, M = past_k.shape[1], past_k.shape[2]
+        rep = Hq // Hkv
+        qg = q.reshape(B, Hkv, rep * L, hd)                                  # head h = kv * rep + r
+        pk, pv = past_k.to(q.dtype), past_v.to(q.dtype)
+        sp = torch.matmul(qg, pk.transpose(-1, -2)).view(B, Hkv, rep, L, M)
+        sn = torch.matmul(qg, k.transpose(-1, -2)).view(B, Hkv, rep, L, L)
+        m = mask.to(q.dtype).view(1, 1, 1, L, M + L)
+        sc = torch.cat([sp, sn], dim=-1) * scale + m
+        p = torch.softmax(sc, dim=-1)
+        pp = p[..., :M].reshape(B, Hkv, rep * L, M)
+        pn = p[..., M:].reshape(B, Hkv, rep * L, L)
+        o = torch.matmul(pp, pv) + torch.matmul(pn, v)
+        return o.view(B, Hkv, rep, L, hd).reshape(B, Hq, L, hd)
 
     def _linear(self, la, x, valid, conv_idx, conv_state, rec_state):
         B, L, _ = x.shape
@@ -136,7 +172,7 @@ class ThinkerStepOV(nn.Module):
         if rep > 1:
             q = q.repeat_interleave(rep, dim=2)
             k = k.repeat_interleave(rep, dim=2)
-        core, state = recurrent_delta_rule(q, k, v, g, beta, rec_state)
+        core, state = recurrent_delta_rule(q, k, v, g, beta, rec_state, self.delta_impl)
         core = la.norm(core.reshape(-1, la.head_v_dim), z.reshape(-1, la.head_v_dim))
         return la.out_proj(core.reshape(B, L, -1)), conv_out, state
 

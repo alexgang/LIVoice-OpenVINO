@@ -41,13 +41,14 @@ def model():
     return tiny_model()
 
 
-@pytest.fixture(scope='module')
-def ir_dir(model, tmp_path_factory):
+@pytest.fixture(scope='module', params=[('split', 'matmul'), ('concat', 'mul')], ids=['v4', 'v3'])
+def ir_dir(model, tmp_path_factory, request):
     d = tmp_path_factory.mktemp('thinker_ir')
     head = torch.nn.Linear(64, 97, bias=False)
     torch.manual_seed(1)
     head.weight.data.normal_(0, 0.1)
-    export_thinker(model, head, str(d), lens=(1, 10), max_len=M, log=lambda *_: None)
+    export_thinker(model, head, str(d), lens=(1, 10), max_len=M, log=lambda *_: None,
+                   attn_impl=request.param[0], delta_impl=request.param[1])
     return str(d), head
 
 
@@ -67,15 +68,17 @@ def test_recurrent_matches_transformers():
     s0 = torch.randn(1, 4, 8, 8)
     ref, rs = qn.torch_recurrent_gated_delta_rule(q, k, v, g=g, beta=b, initial_state=s0,
                                                   output_final_state=True, use_qk_l2norm_in_kernel=True)
-    out, s = recurrent_delta_rule(q, k, v, g, b, s0)
-    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(s, rs, atol=1e-5, rtol=1e-5)
+    for impl in ('mul', 'matmul'):
+        out, s = recurrent_delta_rule(q, k, v, g, b, s0, impl)
+        torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(s, rs, atol=1e-5, rtol=1e-5)
 
 
-def test_torch_step_with_bank_matches_upstream(model):
+@pytest.mark.parametrize('impl', [('concat', 'mul'), ('split', 'matmul'), ('split', 'mul'), ('concat', 'matmul')])
+def test_torch_step_with_bank_matches_upstream(model, impl):
     """The export wrapper + CPU StateBank, executed in torch, equals upstream static runner."""
     from export.export_thinker import build_meta
-    step = ThinkerStepOV(model, M).eval()
+    step = ThinkerStepOV(model, M, attn_impl=impl[0], delta_impl=impl[1]).eval()
     bank = StateBank(build_meta(model, M, (1, 10)))
     ref = _ref_runner(model)
     torch.manual_seed(2)

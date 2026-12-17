@@ -76,13 +76,17 @@ def _set_state_f16(ov_model, step):
 
 
 def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, state_f16=False, log=print,
-                   keep_dtype=False):
+                   keep_dtype=False, attn_impl='split', delta_impl='matmul', weights=None, head_weights='int8_asym'):
+    """weights=None: save FP16 IRs (quantize later with export.quantize).  weights='int4_sym' etc.: compress
+    in memory with NNCF right after conversion and save only the compressed IR (LIV-004: no 15 GB FP16
+    intermediate on disk).  Same NNCF call as export.quantize (group -1, ratio 1)."""
     import openvino as ov
     os.makedirs(out_dir, exist_ok=True)
     text_model = (text_model if keep_dtype else text_model.float()).eval()
-    step = ThinkerStepOV(text_model, max_len).eval()
+    step = ThinkerStepOV(text_model, max_len, attn_impl=attn_impl, delta_impl=delta_impl).eval()
     meta = build_meta(text_model, max_len, lens)
     meta['state_f16'] = bool(state_f16)
+    meta['attn_impl'], meta['delta_impl'] = attn_impl, delta_impl
     meta['input_names'], meta['output_names'] = step.input_names(), step.output_names()
     in_names, out_names = step.input_names(), step.output_names()
     for L in lens:
@@ -98,7 +102,9 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
         m = _boundary_f32(m)
         if state_f16:
             m = _set_state_f16(m, step)
-        ov.save_model(m, os.path.join(out_dir, f'thinker_L{L}.xml'), compress_to_fp16=True)
+        if weights:
+            m = _compress(m, weights)
+        ov.save_model(m, os.path.join(out_dir, f'thinker_L{L}.xml'), compress_to_fp16=not weights)
         log(f'thinker_L{L}: {len(in_names)} inputs / {len(out_names)} outputs, {time.perf_counter() - t0:.1f}s')
     if lm_head is not None:
         head = LmHeadOV((lm_head if keep_dtype else lm_head.float()).eval())
@@ -109,11 +115,25 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
         m.outputs[0].get_tensor().set_names({'logits'})
         m.reshape({'hidden': ov.PartialShape([1, meta['hidden_size']])})
         m = _boundary_f32(m)
-        ov.save_model(m, os.path.join(out_dir, 'lm_head.xml'), compress_to_fp16=True)
+        hw = head_weights if weights else None
+        if hw and hw != 'fp16':
+            m = _compress(m, hw)
+        ov.save_model(m, os.path.join(out_dir, 'lm_head.xml'), compress_to_fp16=not (hw and hw != 'fp16'))
         log('lm_head exported')
+    if weights:
+        meta['weights'] = dict(mode=weights, group=-1, head=head_weights, in_memory=True)
     with open(os.path.join(out_dir, 'thinker_meta.json'), 'w', encoding='utf-8') as f:
         json.dump(meta, f, indent=1)
     return meta
+
+
+def _compress(ov_model, mode):
+    import nncf
+    from export.quantize import _mode
+    kw = dict(mode=_mode(mode))
+    if mode.startswith('int4'):
+        kw.update(group_size=-1, ratio=1.0)
+    return nncf.compress_weights(ov_model, **kw)
 
 
 def load_upstream_thinker(model_dir, dtype='float32'):
@@ -134,11 +154,19 @@ def main():
     ap.add_argument('--state_f16', action='store_true')
     ap.add_argument('--dtype', default='float32', choices=['float32', 'bfloat16'],
                     help='bfloat16 halves export RAM (~9 GB weights instead of ~17 GB)')
+    ap.add_argument('--attn', default='split', choices=['split', 'concat'],
+                    help="split (LIV-004 default): no KV concat / GQA repeat; concat = LIV-003 graphs")
+    ap.add_argument('--delta', default='matmul', choices=['matmul', 'mul'],
+                    help="matmul (LIV-004 default) or mul (LIV-003 graphs) for the gated delta rule")
+    ap.add_argument('--weights', default=None, choices=['int4_sym', 'int8_asym', 'int8_sym'],
+                    help='compress in memory and save only the compressed IR (no FP16 intermediate)')
+    ap.add_argument('--head', default='int8_asym', choices=['int8_asym', 'int8_sym', 'int4_sym', 'fp16'])
     a = ap.parse_args()
     t0 = time.perf_counter()
     th, head = load_upstream_thinker(a.model_dir, a.dtype)
     print(f'loaded in {time.perf_counter() - t0:.1f}s; layers={len(th.layers)}')
-    meta = export_thinker(th, head, a.out, a.lens, a.max_len, a.state_f16, keep_dtype=a.dtype != 'float32')
+    meta = export_thinker(th, head, a.out, a.lens, a.max_len, a.state_f16, keep_dtype=a.dtype != 'float32',
+                          attn_impl=a.attn, delta_impl=a.delta, weights=a.weights, head_weights=a.head)
     print(json.dumps({k: v for k, v in meta.items() if k != 'inv_freq'}, ensure_ascii=False))
 
 

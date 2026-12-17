@@ -51,3 +51,21 @@ def test_quantize_and_g1(tmp_path):
     acc = res['accuracy']['t1']
     assert acc['cos_min'] > 0.99, acc
     assert acc['top1_agree'] >= 0.75, acc
+
+
+def test_export_in_memory_int8(tmp_path):
+    """LIV-004 --weights: compressed IR straight from export, no FP16 intermediate; still matches upstream."""
+    from runtime.ov_thinker import OVStaticThinker
+    m = tiny_model()
+    head = torch.nn.Linear(64, 97, bias=False)
+    d = tmp_path / 'int8'
+    meta = export_thinker(m, head, str(d), lens=(1, 10), max_len=32, log=lambda *_: None, weights='int8_asym')
+    assert meta['weights']['in_memory'] and meta['attn_impl'] == 'split'
+    th = OVStaticThinker(str(d), device='CPU', config={'INFERENCE_PRECISION_HINT': 'f32'})
+    ref = Qwen3_5StaticRunner(m, max_len=32, graph_lens=(), ring=True)
+    torch.manual_seed(5)
+    for n in [12, 10, 1, 1, 9]:
+        x = torch.randn(1, n, 64) * 0.5
+        a, b = th(x), ref(x).clone()
+        c = torch.nn.functional.cosine_similarity(a.reshape(-1, 64), b.reshape(-1, 64)).min().item()
+        assert c > 0.99, c
