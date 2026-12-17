@@ -89,7 +89,7 @@ class Recorder:
         if x is None:
             return
         pkv = kwargs.get('past_key_values')
-        if pkv is None or _cache_len(pkv) == 0:
+        if pkv is None or _cache_len(pkv, getattr(module, 'config', None)) == 0:
             self.resets.append(len(self.thinker))
         h = output.last_hidden_state if hasattr(output, 'last_hidden_state') else output[0]
         self.thinker.append((x.detach().float().cpu().numpy(), h.detach().float().cpu().numpy()))
@@ -118,14 +118,27 @@ class Recorder:
                     lm_calls=len(self.lm), counts=dict(self.counts))
 
 
-def _cache_len(cache):
-    for attr in ('get_seq_length',):
-        if hasattr(cache, attr):
-            try:
-                return int(cache.get_seq_length())
-            except Exception:                 # noqa: BLE001
-                pass
-    return 1
+def _first_full_attn(config):
+    """Index of the first full-attention layer (transformers 5.x hybrid models put linear-attention layers,
+    whose cache length is always 0, at index 0).  None when the config has no layer_types."""
+    for c in (config, getattr(config, 'text_config', None)):
+        kinds = getattr(c, 'layer_types', None) if c is not None else None
+        if kinds:
+            return next((i for i, k in enumerate(kinds) if k == 'full_attention'), 0)
+    return None
+
+
+def _cache_len(cache, config=None):
+    """Tokens already in the KV cache.  LIV-002 fix: DynamicCache.get_seq_length() without a layer index looks at
+    layer 0 (linear attention, always 0) => every forward was recorded as a reset (steps=0).  Mirrors upstream
+    qwen3_5_compat._cached_length()."""
+    if not hasattr(cache, 'get_seq_length'):
+        return 1
+    idx = _first_full_attn(config)
+    try:
+        return int(cache.get_seq_length(idx)) if idx is not None else int(cache.get_seq_length())
+    except Exception:                         # noqa: BLE001
+        return 1
 
 
 def g1_profile(lens, resets):
@@ -148,6 +161,37 @@ def g1_profile(lens, resets):
     if cur:
         steps.append(cur)
     return steps
+
+
+def _n1_stats(items):
+    n1 = [s['n1'] for it in items for s in it['steps']]
+    return dict(n=len(n1), mean=float(np.mean(n1)) if n1 else 0,
+                p50=float(np.percentile(n1, 50)) if n1 else 0,
+                p95=float(np.percentile(n1, 95)) if n1 else 0, max=max(n1) if n1 else 0)
+
+
+def reprofile(out_dir):
+    """LIV-002: re-split decision steps for a run recorded with the old _cache_len bug (resets == every call).
+    Uses thinker_lens already in g1_profile.json; the bad file is kept as g1_profile.cachelen_bug.json."""
+    p = os.path.join(out_dir, 'g1_profile.json')
+    with open(p, encoding='utf-8') as f:
+        prof = json.load(f)
+    bak = os.path.join(out_dir, 'g1_profile.cachelen_bug.json')
+    if not os.path.exists(bak):
+        with open(bak, 'w', encoding='utf-8') as f:
+            json.dump(prof, f, indent=1)
+    for it in prof['items']:
+        it['resets_recorded'] = it.get('resets')
+        it['resets'] = [0] if it['thinker_lens'] else []
+        it['steps'] = g1_profile(it['thinker_lens'], it['resets'])
+    prof['n1_per_step'] = _n1_stats(prof['items'])
+    prof['reprofiled'] = 'resets = first forward of each item (LIV-002 _cache_len fix)'
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump(prof, f, indent=1)
+    for it in prof['items']:
+        print(f"[golden] {it['id']}: thinker_calls={it['thinker_calls']} steps={len(it['steps'])}")
+    print('[golden] n1 per step:', json.dumps(prof['n1_per_step']))
+    return 0
 
 
 def install(model, rec, log):
@@ -181,12 +225,19 @@ def install(model, rec, log):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--model_dir', required=True)
-    ap.add_argument('--input_jsonl', required=True)
+    ap.add_argument('--model_dir')
+    ap.add_argument('--input_jsonl')
+    ap.add_argument('--reprofile', action='store_true',
+                    help='recompute g1_profile.json from an existing --out dir (no inference); resets = first forward '
+                         'of each item (each item starts with an empty cache)')
     ap.add_argument('--out', required=True)
     ap.add_argument('--chunk_ms', type=int, default=1920)
     ap.add_argument('--keep_calls', type=int, default=40)
     a, extra = ap.parse_known_args()
+    if a.reprofile:
+        return reprofile(a.out)
+    if not a.model_dir or not a.input_jsonl:
+        ap.error('--model_dir and --input_jsonl are required unless --reprofile')
     os.makedirs(a.out, exist_ok=True)
     from inference import infer_offline as io
 
@@ -227,11 +278,7 @@ def main():
                 merged[name][json.dumps(s, sort_keys=True)] = s
     with open(os.path.join(a.out, 'shapes.json'), 'w', encoding='utf-8') as f:
         json.dump({k: list(v.values()) for k, v in merged.items()}, f, indent=1)
-    n1 = [s['n1'] for it in state.get('items', []) for s in it['steps']]
-    prof = dict(items=state.get('items', []),
-                n1_per_step=dict(n=len(n1), mean=float(np.mean(n1)) if n1 else 0,
-                                 p50=float(np.percentile(n1, 50)) if n1 else 0,
-                                 p95=float(np.percentile(n1, 95)) if n1 else 0, max=max(n1) if n1 else 0))
+    prof = dict(items=state.get('items', []), n1_per_step=_n1_stats(state.get('items', [])))
     with open(os.path.join(a.out, 'g1_profile.json'), 'w', encoding='utf-8') as f:
         json.dump(prof, f, indent=1)
     print('[golden] n1 per step:', json.dumps(prof['n1_per_step']))

@@ -458,9 +458,9 @@ def record_failure(r, exc, summary, results):
 
 def write_outputs(args, results, summary):
     """写 results.jsonl 与 summary.json，并打印 summary。"""
-    with open(os.path.join(args.out_dir, 'results.jsonl'), 'w') as f:
+    with open(os.path.join(args.out_dir, 'results.jsonl'), 'w', encoding='utf-8') as f:   # livoice_ov: GBK fix (LIV-002)
         for res in results:
             f.write(json.dumps(res, ensure_ascii=False) + '\n')
-    json.dump(summary, open(os.path.join(args.out_dir, 'summary.json'), 'w'),
-              ensure_ascii=False, indent=2)
+    with open(os.path.join(args.out_dir, 'summary.json'), 'w', encoding='utf-8') as f:   # livoice_ov: GBK fix
+        json.dump(summary, f, ensure_ascii=False, indent=2)
     print(json.dumps(summary, ensure_ascii=False))
