@@ -25,30 +25,32 @@ $Up = Join-Path $Root "third_party\LIVoice-Simul"
 $TorchIdx = "https://download.pytorch.org/whl/cpu"
 # 上游 requirements 去掉 CUDA 专用的 fla-core
 $UpReq = Join-Path $Root "results\_upstream_req_nofla.txt"
-Get-Content (Join-Path $Up "requirements.txt") | Where-Object { $_ -notmatch "^\s*fla-core" } | Set-Content $UpReq -Encoding utf8
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+$reqLines = [System.IO.File]::ReadAllLines((Join-Path $Up "requirements.txt"), [System.Text.Encoding]::UTF8) | Where-Object { $_ -notmatch "^\s*fla-core" }
+[System.IO.File]::WriteAllLines($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($UpReq), [string[]]$reqLines, $Utf8NoBom)  # LIV-002a: PS5.1 GBK/BOM fix
 
 function New-Venv($name) {
     if (-not (Test-Path $name)) { & $py[0] $py[1] -m venv $name }
     $exe = Join-Path $Root "$name\Scripts\python.exe"
-    & $exe -m pip install -q @PipArgs --upgrade pip
+    & $exe -m pip install -q @PipArgs --upgrade pip; if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
     return $exe
 }
 
 if ($Only -ne "rt") {
     Write-Host "== .venv_export（导出/量化/CPU 参考）"
     $e = New-Venv ".venv_export"
-    & $e -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx @(if ($Proxy) { @("--proxy", $Proxy) })
-    & $e -m pip install -q @PipArgs -r $UpReq
-    & $e -m pip install -q @PipArgs openvino==2026.5.0 nncf pytest
+    & $e -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx @(if ($Proxy) { @("--proxy", $Proxy) }); if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
+    & $e -m pip install -q @PipArgs -r $UpReq; if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
+    & $e -m pip install -q @PipArgs openvino==2026.5.0 nncf pytest; if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
     & $e -m pip freeze | Set-Content results\liv001_pip_export.txt -Encoding utf8
     & $e -c "import torch,transformers,openvino,nncf;print('export OK torch',torch.__version__,'tf',transformers.__version__,'ov',openvino.__version__,'nncf',nncf.__version__)"
 }
 if ($Only -ne "export") {
     Write-Host "== .venv_rt（运行时：OV + CPU torch 作胶水）"
     $r = New-Venv ".venv_rt"
-    & $r -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx @(if ($Proxy) { @("--proxy", $Proxy) })
-    & $r -m pip install -q @PipArgs -r $UpReq
-    & $r -m pip install -q @PipArgs openvino==2026.5.0 openvino-tokenizers==2026.5.0.0 openvino-genai==2026.5.0.0 aiohttp==3.14.3 psutil pytest
+    & $r -m pip install -q torch==2.9.1 torchaudio==2.9.1 --index-url $TorchIdx @(if ($Proxy) { @("--proxy", $Proxy) }); if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
+    & $r -m pip install -q @PipArgs -r $UpReq; if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
+    & $r -m pip install -q @PipArgs openvino==2026.5.0 openvino-tokenizers==2026.5.0.0 openvino-genai==2026.5.0.0 aiohttp==3.14.3 psutil pytest; if ($LASTEXITCODE -ne 0) { throw "pip install failed rc=$LASTEXITCODE" }
     & $r -m pip freeze | Set-Content results\liv001_pip_rt.txt -Encoding utf8
     & $r -c "import openvino as ov;c=ov.Core();print('rt OK ov',ov.__version__,'devices',c.available_devices);[print(' ',d,c.get_property(d,'FULL_DEVICE_NAME')) for d in c.available_devices]"
 }
