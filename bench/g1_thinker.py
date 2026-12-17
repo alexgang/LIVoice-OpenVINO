@@ -6,8 +6,11 @@
 Speed (needs MACHINE_LOCK held by the caller; pass --timing_valid accordingly):
   * L=1 step, L=10 step, lm_head latency (median / p95 over many steps), across positions that wrap the
     2048-slot ring, plus compile time and process RSS.
-  * chunk estimate = t(L10) + (n1 + 1) * (t(L1) + t(lm_head)) with n1 from the golden profile (p50 / p95),
-    G1 PASS if the p95 estimate < 1400 ms.
+  * chunk estimate = t(L10) + (n1 + 1) * (t(L1) + t(lm_head)) with n1 from the golden profile (p50 / p95)
+    (kept for continuity as chunk_ms_p95_legacy: it under-counts, real chunk forwards are L=21..26).
+  * LIV-003a replay estimate (the gate): every golden decision step (L, n1) is costed with the measured
+    per-graph latencies, decomposing L exactly like OVStaticThinker (Lmax steps + one end-padded step or
+    single steps), + one lm_head per forward.  G1 PASS if the p95 over steps (p95 latencies) < 1400 ms.
 Accuracy (if --golden): replay every recorded thinker forward (same order, resets at attempt starts),
   hidden cosine per call, lm_head top-1 agreement vs golden top-1 and top-1-in-golden-top-5.
 """
@@ -70,13 +73,52 @@ def speed(th, lm, D, rounds, n1, seed=0):
                 final_pos=th.pos, wrapped=th.pos > th.max_len)
 
 
-def accuracy(th, lm, golden_dir):
+def decompose(L, lens, pad_min):
+    """Graph lengths OVStaticThinker.__call__ runs for an L-token forward (same rule, no inference)."""
+    lens = sorted(lens)
+    Lmax, out, i = lens[-1], [], 0
+    while i < L:
+        rest = L - i
+        if rest >= Lmax or rest in lens:
+            g = nv = min(rest, Lmax)
+        elif rest >= pad_min:
+            g, nv = Lmax, rest
+        else:
+            g = nv = max(l for l in lens if l <= rest)
+        out.append(g)
+        i += nv
+    return out
+
+
+def replay_estimate(steps, t_graph, t_lm, lens, pad_min):
+    """steps: [{'L','n1'}]; t_graph: {L: sec}; returns per-step chunk ms list."""
+    res = []
+    for s in steps:
+        ms = sum(t_graph[g] for g in decompose(int(s['L']), lens, pad_min)) + t_lm
+        ms += int(s['n1']) * (t_graph[1] + t_lm)
+        res.append(ms)
+    return res
+
+
+def resets_for(z, n, prof_item=None):
+    """LIV-003a: goldens recorded before the LIV-002 _cache_len fix mark EVERY forward as a reset, which made the
+    replay drop all context (cos ~0.1-0.2 even on CPU FP16).  If resets cover every call, use the reprofiled
+    resets (each item starts with an empty cache and keeps it) instead.  Returns (set, source)."""
+    rec = [int(r) for r in z['resets']]
+    if n > 1 and len(rec) >= n:
+        if prof_item is not None and prof_item.get('resets') is not None and len(prof_item['resets']) < n:
+            return set(int(r) for r in prof_item['resets']), 'g1_profile'
+        return {0}, 'first_call'
+    return set(rec), 'npz'
+
+
+def accuracy(th, lm, golden_dir, prof_items=None):
     rep = {}
     for f in sorted(glob.glob(os.path.join(golden_dir, 'thinker_*.npz'))):
         tag = os.path.basename(f)[len('thinker_'):-4]
         z = np.load(f)
-        resets = set(int(r) for r in z['resets'])
         n = len([k for k in z.files if k.startswith('x_')])
+        resets, rsrc = resets_for(z, n, (prof_items or {}).get(tag))
         lmf = os.path.join(golden_dir, f'lmhead_{tag}.npz')
         gl = np.load(lmf) if os.path.exists(lmf) else None
         cos, top1, top5 = [], [], []
@@ -92,7 +134,7 @@ def accuracy(th, lm, golden_dir):
                 pred = int(lm(torch.from_numpy(h[0, -1])).argmax())
                 top1.append(pred == int(gl['idx'][i][0]))
                 top5.append(pred in set(int(v) for v in gl['idx'][i][:5]))
-        rep[tag] = dict(calls=n, cos_min=round(min(cos), 5) if cos else None,
+        rep[tag] = dict(calls=n, resets=len(resets), resets_source=rsrc, cos_min=round(min(cos), 5) if cos else None,
                         cos_p01=round(float(np.percentile(cos, 1)), 5) if cos else None,
                         cos_mean=round(float(np.mean(cos)), 5) if cos else None,
                         top1_agree=round(float(np.mean(top1)), 4) if top1 else None,
@@ -134,10 +176,12 @@ def main():
     D = int(comp['meta']['hidden_size'])
     res['meta'] = {k: v for k, v in comp['meta'].items() if k not in ('inv_freq', 'input_names', 'output_names')}
 
-    prof = None
+    prof, prof_items = None, {}
     if a.golden and os.path.exists(os.path.join(a.golden, 'g1_profile.json')):
         with open(os.path.join(a.golden, 'g1_profile.json'), encoding='utf-8') as f:
-            prof = json.load(f)['n1_per_step']
+            pj = json.load(f)
+        prof = pj['n1_per_step']
+        prof_items = {it['id']: it for it in pj.get('items', [])}
     n1 = a.n1 or (int(np.ceil(prof['p95'])) if prof else 30)
     if not a.skip_speed:
         sp = speed(th, lm, D, a.rounds, n1)
@@ -146,16 +190,31 @@ def main():
         t10p, t1p, tlp = sp['L10_ms']['p95'], sp['L1_ms']['p95'], sp['lm_head_ms']['p95']
         n1_p50 = prof['p50'] if prof else n1
         est = dict(n1_p50=n1_p50, n1_p95=n1,
-                   chunk_ms_typical=round(t10 + (n1_p50 + 1) * (t1 + tl), 1),
-                   chunk_ms_p95=round(t10p + (n1 + 1) * (t1p + tlp), 1),
+                   chunk_ms_typical_legacy=round(t10 + (n1_p50 + 1) * (t1 + tl), 1),
+                   chunk_ms_p95_legacy=round(t10p + (n1 + 1) * (t1p + tlp), 1),
                    tok_per_s=round(1000.0 / (t1 + tl), 1) if t1 else None)
-        est['G1'] = 'PASS' if est['chunk_ms_p95'] < G1_LIMIT_MS else 'FAIL'
+        est['G1_legacy'] = 'PASS' if est['chunk_ms_p95_legacy'] < G1_LIMIT_MS else 'FAIL'
+        steps = [s for it in prof_items.values() for s in it.get('steps', [])]
+        if steps:
+            Lmax = max(th.lens)
+            g50 = {1: t1, Lmax: t10}
+            g95 = {1: t1p, Lmax: t10p}
+            r50 = replay_estimate(steps, g50, tl, [1, Lmax], th.pad_min)
+            r95 = replay_estimate(steps, g95, tlp, [1, Lmax], th.pad_min)
+            est.update(replay_steps=len(steps),
+                       chunk_ms_replay_p50=round(float(np.percentile(r50, 50)), 1),
+                       chunk_ms_replay_p95=round(float(np.percentile(r95, 95)), 1),
+                       chunk_ms_replay_max=round(float(max(r95)), 1))
+            est['G1'] = 'PASS' if est['chunk_ms_replay_p95'] < G1_LIMIT_MS else 'FAIL'
+            est['gate'] = 'replay'
+        else:
+            est['G1'], est['gate'] = est['G1_legacy'], 'legacy'
         res['g1_estimate'] = est
         print('[speed]', json.dumps(sp))
         print('[G1]', json.dumps(est))
     res['rss_peak_mb'] = rss_mb()
     if a.golden:
-        res['accuracy'] = accuracy(th, lm, a.golden)
+        res['accuracy'] = accuracy(th, lm, a.golden, prof_items)
     res['timing_valid'] = a.timing_valid
     res['thinker_stats'] = {k: (v if k != 'sec' else {L: round(s, 3) for L, s in v.items()})
                             for k, v in th.stats.items()}
