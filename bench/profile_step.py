@@ -24,7 +24,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from runtime.devices import compile_config, device_names  # noqa: E402
-from runtime.state_bank import StateBank  # noqa: E402
+from runtime.state_bank import SlotBank, StateBank  # noqa: E402
 
 
 def _stats(ts):
@@ -38,15 +38,18 @@ def _feeds(cm, meta, L, rng):
         for n in p.get_names():
             types[n] = p.get_element_type().to_dtype()
     first = lambda pref, idx: types.get(f'{pref}.{idx[0]}', np.float32) if idx else np.float32  # noqa: E731
-    bank = StateBank(meta, kv_dtype=first('past_k', meta['full_idx']), conv_dtype=first('conv', meta['lin_idx']),
-                     ring=True)
+    if meta.get('kv_mode') == 'stateful':
+        bank = SlotBank(meta, ring=True)
+    else:
+        bank = StateBank(meta, kv_dtype=first('past_k', meta['full_idx']), conv_dtype=first('conv', meta['lin_idx']),
+                         ring=True)
     filled = min(64, bank.M // 2)                      # a realistic, partly filled cache
     bank.pos = filled
     bank.slot_time[:filled] = np.arange(filled)
     f = bank.step_inputs(L, L)
     f['x'] = (rng.standard_normal((1, L, meta['hidden_size'])) * 0.1).astype(types.get('x', np.float32))
     f.update(bank.state_inputs())
-    return f
+    return {k: v for k, v in f.items() if k in types}
 
 
 def _names(port):

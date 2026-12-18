@@ -16,7 +16,7 @@ import time
 import numpy as np
 import torch
 
-from .state_bank import StateBank
+from .state_bank import SlotBank, StateBank
 
 log = logging.getLogger('livoice_ov.thinker')
 
@@ -130,6 +130,77 @@ class OVStaticThinker:
         outs = {n: req.get_tensor(p).data for n, p in self.out_ports[L]}
         self.bank.commit(outs, nv)
         return np.array(outs['hidden'][:, :nv], dtype=np.float32)
+
+
+class OVStatefulThinker(OVStaticThinker):
+    """Same API as OVStaticThinker for IRs exported with --stateful (LIV-005): KV / conv / recurrent states are
+    ReadValue/Assign variables inside each compiled graph, so nothing big crosses the host boundary per step.
+    The L=1 and L=Lmax graphs have separate variables: when the step length changes, the states are handed
+    over once (query_state -> set_state), i.e. about twice per chunk instead of on every step."""
+
+    def __init__(self, ir_dir=None, device='NPU', max_len=None, lens=None, ring=True, core=None,
+                 compiled=None, config=None, pad_min=4):
+        self.compiled = compiled or compile_thinker(ir_dir, device, lens, config, core)
+        self.meta = self.compiled['meta']
+        if self.meta.get('kv_mode') != 'stateful':
+            raise ValueError('IR is not stateful; use OVStaticThinker')
+        if max_len is not None and int(max_len) != int(self.meta['max_len']):
+            raise ValueError(f'IR was exported for max_len={self.meta["max_len"]}, asked {max_len}')
+        self.max_len = int(self.meta['max_len'])
+        self.ring = bool(ring)
+        self.lens = sorted(self.compiled['models'])
+        self.graph_lens = tuple(self.lens)
+        self.pad_min = int(pad_min)
+        self.requests = {L: m.create_infer_request() for L, m in self.compiled['models'].items()}
+        m0 = self.compiled['models'][self.lens[0]]
+        self.x_dtype = next((p.get_element_type().to_dtype() for p in m0.inputs if 'x' in p.get_names()),
+                            np.float32)
+        self.out_ports = {L: [(_port_name(p, self.meta['output_names']), p) for p in m.outputs]
+                          for L, m in self.compiled['models'].items()}
+        self.bank = SlotBank(self.meta, ring=self.ring)
+        self.active = None
+        self.stats = dict(steps={L: 0 for L in self.lens}, sec={L: 0.0 for L in self.lens}, padded=0,
+                          handoffs=0, handoff_sec=0.0)
+        self.reset()
+
+    def reset(self):
+        self.bank.reset()
+        for r in self.requests.values():
+            r.reset_state()
+        self.active = None
+
+    def _handoff(self, L):
+        if self.active is None or self.active == L:
+            self.active = L
+            return
+        t0 = time.perf_counter()
+        src = {s.name: s for s in self.requests[self.active].query_state()}
+        for s in self.requests[L].query_state():
+            s.state = src[s.name].state
+        self.stats['handoffs'] += 1
+        self.stats['handoff_sec'] += time.perf_counter() - t0
+        self.active = L
+
+    def _step(self, xs, L, nv):
+        if nv < L:
+            xs = np.concatenate([xs, np.zeros((1, L - nv, xs.shape[2]), dtype=xs.dtype)], axis=1)
+        feeds = self.bank.step_inputs(L, nv)
+        feeds['x'] = xs.astype(self.x_dtype, copy=False)
+        self._handoff(L)
+        req = self.requests[L]
+        t0 = time.perf_counter()
+        req.infer(feeds)
+        self.stats['sec'][L] += time.perf_counter() - t0
+        self.stats['steps'][L] += 1
+        h = np.array(req.get_tensor(dict(self.out_ports[L])['hidden']).data[:, :nv], dtype=np.float32)
+        self.bank.commit(None, nv)
+        return h
+
+
+def make_thinker(compiled, pad_min=4, **kw):
+    """OVStatefulThinker for --stateful IRs, else OVStaticThinker."""
+    cls = OVStatefulThinker if compiled['meta'].get('kv_mode') == 'stateful' else OVStaticThinker
+    return cls(compiled=compiled, pad_min=pad_min, **kw)
 
 
 class OVLmHead:

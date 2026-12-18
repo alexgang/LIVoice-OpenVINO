@@ -76,18 +76,28 @@ def _set_state_f16(ov_model, step):
 
 
 def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, state_f16=False, log=print,
-                   keep_dtype=False, attn_impl='split', delta_impl='matmul', weights=None, head_weights='int8_asym'):
+                   keep_dtype=False, attn_impl='split', delta_impl='matmul', weights=None, head_weights='int8_asym',
+                   stateful=False):
     """weights=None: save FP16 IRs (quantize later with export.quantize).  weights='int4_sym' etc.: compress
     in memory with NNCF right after conversion and save only the compressed IR (LIV-004: no 15 GB FP16
-    intermediate on disk).  Same NNCF call as export.quantize (group -1, ratio 1)."""
+    intermediate on disk).  Same NNCF call as export.quantize (group -1, ratio 1).
+    stateful=True (LIV-005): KV written in-graph (kv_mode='inplace') and every state (KV, conv, recurrent) turned
+    into ReadValue/Assign, so states stay on the device; inputs are only x/cos/sin/mask/valid/conv_idx/slots."""
+    if stateful and state_f16:
+        raise ValueError('--state_f16 does not apply to stateful graphs')
     import openvino as ov
     os.makedirs(out_dir, exist_ok=True)
     text_model = (text_model if keep_dtype else text_model.float()).eval()
-    step = ThinkerStepOV(text_model, max_len, attn_impl=attn_impl, delta_impl=delta_impl).eval()
+    step = ThinkerStepOV(text_model, max_len, attn_impl=attn_impl, delta_impl=delta_impl,
+                         kv_mode='inplace' if stateful else 'host').eval()
     meta = build_meta(text_model, max_len, lens)
     meta['state_f16'] = bool(state_f16)
     meta['attn_impl'], meta['delta_impl'] = attn_impl, delta_impl
+    meta['kv_mode'] = 'stateful' if stateful else 'host'
+    meta['kv_slots'] = step.kv_slots()
     meta['input_names'], meta['output_names'] = step.input_names(), step.output_names()
+    if stateful:
+        meta['state_pairs'] = step.state_pairs()
     in_names, out_names = step.input_names(), step.output_names()
     for L in lens:
         t0 = time.perf_counter()
@@ -102,6 +112,9 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
         m = _boundary_f32(m)
         if state_f16:
             m = _set_state_f16(m, step)
+        if stateful:
+            from openvino._offline_transformations import apply_make_stateful_transformation
+            apply_make_stateful_transformation(m, step.state_pairs())
         if weights:
             m = _compress(m, weights)
         ov.save_model(m, os.path.join(out_dir, f'thinker_L{L}.xml'), compress_to_fp16=not weights)
@@ -161,12 +174,15 @@ def main():
     ap.add_argument('--weights', default=None, choices=['int4_sym', 'int8_asym', 'int8_sym'],
                     help='compress in memory and save only the compressed IR (no FP16 intermediate)')
     ap.add_argument('--head', default='int8_asym', choices=['int8_asym', 'int8_sym', 'int4_sym', 'fp16'])
+    ap.add_argument('--stateful', action='store_true',
+                    help='LIV-005: KV/conv/recurrent states as ReadValue/Assign (stay on device)')
     a = ap.parse_args()
     t0 = time.perf_counter()
     th, head = load_upstream_thinker(a.model_dir, a.dtype)
     print(f'loaded in {time.perf_counter() - t0:.1f}s; layers={len(th.layers)}')
     meta = export_thinker(th, head, a.out, a.lens, a.max_len, a.state_f16, keep_dtype=a.dtype != 'float32',
-                          attn_impl=a.attn, delta_impl=a.delta, weights=a.weights, head_weights=a.head)
+                          attn_impl=a.attn, delta_impl=a.delta, weights=a.weights, head_weights=a.head,
+                          stateful=a.stateful)
     print(json.dumps({k: v for k, v in meta.items() if k != 'inv_freq'}, ensure_ascii=False))
 
 

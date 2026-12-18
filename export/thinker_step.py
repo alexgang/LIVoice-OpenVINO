@@ -57,14 +57,19 @@ def recurrent_delta_rule(q, k, v, g, beta, state, impl='matmul'):
 
 
 class ThinkerStepOV(nn.Module):
-    def __init__(self, text_model, max_len=2048, attn_impl='split', delta_impl='matmul'):
+    def __init__(self, text_model, max_len=2048, attn_impl='split', delta_impl='matmul', kv_mode='host'):
         """attn_impl='concat': cat(past, new) KV + repeat_interleave for GQA + SDPA (LIV-003 graphs);
         'split': grouped-query scores against past and new KV separately, one softmax over both, no KV
         concat / repeat (LIV-004: Concat dominated NPU, repeat Gather ~20% of GPU L1)."""
         super().__init__()
-        if attn_impl not in ('concat', 'split') or delta_impl not in ('mul', 'matmul'):
-            raise ValueError(f'attn_impl={attn_impl} delta_impl={delta_impl}')
+        if attn_impl not in ('concat', 'split') or delta_impl not in ('mul', 'matmul') \
+                or kv_mode not in ('host', 'inplace'):
+            raise ValueError(f'attn_impl={attn_impl} delta_impl={delta_impl} kv_mode={kv_mode}')
         self.attn_impl, self.delta_impl = attn_impl, delta_impl
+        # kv_mode='inplace' (LIV-005): KV buffers have M+1 slots (slot M = trash for end-padded tokens), an extra
+        # input `slots` [L] gives the ring slot of every new token and the graph scatters k/v into the buffers,
+        # returning the FULL buffers (kv_k.i / kv_v.i) so that export can turn every state into ReadValue/Assign.
+        self.kv_mode = kv_mode
         self.m = text_model
         self.max_len = int(max_len)
         cfg = text_model.config
@@ -73,8 +78,21 @@ class ThinkerStepOV(nn.Module):
         self.cfg = cfg
 
     # ---- names -------------------------------------------------------------
+    def kv_slots(self):
+        return self.max_len + (1 if self.kv_mode == 'inplace' else 0)
+
+    def state_pairs(self):
+        """input name -> output name of every state (for make_stateful)."""
+        out_k = 'kv' if self.kv_mode == 'inplace' else 'new'
+        d = {}
+        for i in self.full_idx:
+            d[f'past_k.{i}'], d[f'past_v.{i}'] = f'{out_k}_k.{i}', f'{out_k}_v.{i}'
+        for j in self.lin_idx:
+            d[f'conv.{j}'], d[f'rec.{j}'] = f'conv_out.{j}', f'rec_out.{j}'
+        return d
+
     def input_names(self):
-        names = ['x', 'cos', 'sin', 'mask', 'valid', 'conv_idx']
+        names = ['x', 'cos', 'sin', 'mask', 'valid', 'conv_idx'] + (['slots'] if self.kv_mode == 'inplace' else [])
         for i in self.full_idx:
             names += [f'past_k.{i}', f'past_v.{i}']
         for j in self.lin_idx:
@@ -83,8 +101,9 @@ class ThinkerStepOV(nn.Module):
 
     def output_names(self):
         names = ['hidden']
+        o = 'kv' if self.kv_mode == 'inplace' else 'new'
         for i in self.full_idx:
-            names += [f'new_k.{i}', f'new_v.{i}']
+            names += [f'{o}_k.{i}', f'{o}_v.{i}']
         for j in self.lin_idx:
             names += [f'conv_out.{j}', f'rec_out.{j}']
         return names
@@ -96,14 +115,17 @@ class ThinkerStepOV(nn.Module):
         rot = self.m.rotary_emb
         pos = torch.arange(L)[None]
         cos, sin = rot(torch.zeros(1, L, D, dtype=dtype), pos)
-        mask = torch.full((1, 1, L, M + L), float('-inf'))
-        mask[0, 0, :, M:] = torch.triu(torch.full((L, L), float('-inf')), 1)
+        S = self.kv_slots()
+        mask = torch.full((1, 1, L, S + L), float('-inf'))
+        mask[0, 0, :, S:] = torch.triu(torch.full((L, L), float('-inf')), 1)
         K = self.m.layers[self.lin_idx[0]].linear_attn.conv_kernel_size if self.lin_idx else 4
         conv_idx = torch.arange(L, L + K - 1)            # all valid -> last K-1 columns of cat(conv, mixed)
         ins = [torch.randn(1, L, D, dtype=dtype) * 0.1, cos.to(dtype), sin.to(dtype), mask,
                torch.ones(L), conv_idx]
+        if self.kv_mode == 'inplace':
+            ins.append(torch.arange(L, dtype=torch.int64))
         for _ in self.full_idx:
-            shape = (1, cfg.num_key_value_heads, M, cfg.head_dim)
+            shape = (1, cfg.num_key_value_heads, S, cfg.head_dim)
             ins += [torch.zeros(shape, dtype=dtype), torch.zeros(shape, dtype=dtype)]
         for j in self.lin_idx:
             la = self.m.layers[j].linear_attn
@@ -177,6 +199,9 @@ class ThinkerStepOV(nn.Module):
         return la.out_proj(core.reshape(B, L, -1)), conv_out, state
 
     def forward(self, x, cos, sin, mask, valid, conv_idx, *state):
+        slots = None
+        if self.kv_mode == 'inplace':
+            slots, state = state[0], state[1:]
         nf = len(self.full_idx)
         kv = {i: (state[2 * n], state[2 * n + 1]) for n, i in enumerate(self.full_idx)}
         lin = {j: (state[2 * nf + 2 * n], state[2 * nf + 2 * n + 1]) for n, j in enumerate(self.lin_idx)}
@@ -187,6 +212,10 @@ class ThinkerStepOV(nn.Module):
             y = layer.input_layernorm(h)
             if layer.layer_type == 'full_attention':
                 y, k, v = self._attn(layer, y, cos, sin, mask, *kv[i])
+                if slots is not None:
+                    pk, pv = kv[i]
+                    idx = slots.view(1, 1, -1, 1).expand(1, pk.shape[1], k.shape[2], pk.shape[3])
+                    k, v = pk.scatter(2, idx, k.to(pk.dtype)), pv.scatter(2, idx, v.to(pv.dtype))
                 new_kv[i] = (k, v)
             else:
                 y, c, s = self._linear(layer.linear_attn, y, valid, conv_idx, *lin[i])

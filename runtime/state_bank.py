@@ -81,3 +81,40 @@ class StateBank:
             self.rec[j][...] = outs[f'rec_out.{j}']
         self.slot_time[slots] = self.pos + np.arange(n_valid)
         self.pos += n_valid
+
+
+class SlotBank(StateBank):
+    """Host bookkeeping for STATEFUL graphs (LIV-005): no state arrays (they live in the device's
+    ReadValue/Assign variables), only positions / slot times.  KV buffers have M+1 slots; slot M is the trash
+    slot that end-padded tokens are scattered into (always masked)."""
+
+    def __init__(self, meta, ring=True):           # noqa: D401  (no super().__init__: no big arrays)
+        self.meta = meta
+        self.M = int(meta['max_len'])
+        self.ring = ring
+        self.full_idx = list(meta['full_idx'])
+        self.lin_idx = list(meta['lin_idx'])
+        self.inv_freq = np.asarray(meta['inv_freq'], dtype=np.float32)
+        self.rope_scale = float(meta.get('attention_scaling', 1.0))
+        self.K1 = int(meta['conv_kernel']) - 1
+        self.k = self.v = self.conv = self.rec = {}
+        self.slot_time = np.full(self.M, -1, dtype=np.int64)
+        self.pos = 0
+
+    def step_inputs(self, L, n_valid):
+        d = super().step_inputs(L, n_valid)
+        m = d['mask']                                                       # [1,1,L,M+L]
+        trash = np.full((1, 1, L, 1), NEG, dtype=np.float32)
+        d['mask'] = np.concatenate([m[..., :self.M], trash, m[..., self.M:]], axis=-1)
+        slots = np.full(L, self.M, dtype=np.int64)
+        slots[:n_valid] = (self.pos + np.arange(n_valid)) % self.M
+        d['slots'] = slots
+        return d
+
+    def state_inputs(self):
+        return {}
+
+    def commit(self, outs, n_valid):
+        slots = (self.pos + np.arange(n_valid)) % self.M
+        self.slot_time[slots] = self.pos + np.arange(n_valid)
+        self.pos += n_valid

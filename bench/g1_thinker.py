@@ -29,7 +29,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from runtime.devices import compile_config, device_names  # noqa: E402
-from runtime.ov_thinker import OVLmHead, OVStaticThinker, compile_thinker  # noqa: E402
+from runtime.ov_thinker import OVLmHead, OVStaticThinker, compile_thinker, make_thinker  # noqa: F401  # noqa: E402
 
 G1_LIMIT_MS = 1400.0
 
@@ -172,7 +172,7 @@ def main():
     lm = OVLmHead(a.ir_dir, lm_dev, core=core, config=lm_cfg)
     res['compile_sec'] = dict(comp['compile_sec'], total=round(time.perf_counter() - t0, 2))
     res['rss_after_compile_mb'] = rss_mb()
-    th = OVStaticThinker(compiled=comp, pad_min=a.pad_min)
+    th = make_thinker(comp, pad_min=a.pad_min)
     D = int(comp['meta']['hidden_size'])
     res['meta'] = {k: v for k, v in comp['meta'].items() if k not in ('inv_freq', 'input_names', 'output_names')}
 
