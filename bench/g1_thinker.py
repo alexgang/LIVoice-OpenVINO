@@ -11,6 +11,10 @@ Speed (needs MACHINE_LOCK held by the caller; pass --timing_valid accordingly):
   * LIV-003a replay estimate (the gate): every golden decision step (L, n1) is costed with the measured
     per-graph latencies, decomposing L exactly like OVStaticThinker (Lmax steps + one end-padded step or
     single steps), + one lm_head per forward.  G1 PASS if the p95 over steps (p95 latencies) < 1400 ms.
+  * LIV-007: stateful thinkers hand their state over whenever the graph length changes (L10 <-> L1, ~2 per
+    chunk).  That time is now measured separately (speed.handoff_ms), removed from the L1/L10 samples, and the
+    replay adds handoff p50/p95 once per graph switch of each step (replay_handoffs_per_step).  The LIV-003a..006
+    numbers (handoff inside the L1 p95, multiplied by n1) stay as *_legacy fields.
 Accuracy (if --golden): replay every recorded thinker forward (same order, resets at attempt starts),
   hidden cosine per call, lm_head top-1 agreement vs golden top-1 and top-1-in-golden-top-5.
 """
@@ -46,30 +50,50 @@ def pct(a, q):
     return round(float(np.percentile(a, q)) * 1000, 2) if len(a) else None
 
 
+def _handoff_sec(th):
+    return float(getattr(th, 'stats', {}).get('handoff_sec', 0.0))
+
+
 def speed(th, lm, D, rounds, n1, seed=0):
+    """LIV-007: the state handoff of stateful thinkers (L10 <-> L1 graph switch, inside th(x)) is timed separately
+    and removed from the L1/L10 samples (L1_ms / L10_ms); the raw samples are kept as L1_ms_legacy /
+    L10_ms_legacy (LIV-003..006 numbers, handoff included)."""
     rng = np.random.default_rng(seed)
-    t1, t10, tlm = [], [], []
+    t1, t10, tlm, t1_raw, t10_raw, tho = [], [], [], [], [], []
+
+    def call(x, clean, raw):
+        h0 = _handoff_sec(th)
+        t0 = time.perf_counter()
+        h = th(x)
+        dt = time.perf_counter() - t0
+        dh = _handoff_sec(th) - h0
+        raw.append(dt)
+        clean.append(dt - dh)
+        if dh > 0:
+            tho.append(dh)
+        return h
+
     th.reset()
     th(torch.from_numpy(rng.standard_normal((1, 64, D)).astype(np.float32) * 0.1))   # prompt-like prefill
     for _ in range(rounds):
         x10 = torch.from_numpy(rng.standard_normal((1, 10, D)).astype(np.float32) * 0.1)
-        t0 = time.perf_counter()
-        h = th(x10)
-        t10.append(time.perf_counter() - t0)
+        h = call(x10, t10, t10_raw)
         t0 = time.perf_counter()
         lm(h[0, -1])
         tlm.append(time.perf_counter() - t0)
         for _ in range(n1):
             x1 = torch.from_numpy(rng.standard_normal((1, 1, D)).astype(np.float32) * 0.1)
-            t0 = time.perf_counter()
-            h = th(x1)
-            t1.append(time.perf_counter() - t0)
+            h = call(x1, t1, t1_raw)
             t0 = time.perf_counter()
             lm(h[0, -1])
             tlm.append(time.perf_counter() - t0)
     return dict(L1_ms=dict(p50=pct(t1, 50), p95=pct(t1, 95), n=len(t1)),
                 L10_ms=dict(p50=pct(t10, 50), p95=pct(t10, 95), n=len(t10)),
                 lm_head_ms=dict(p50=pct(tlm, 50), p95=pct(tlm, 95), n=len(tlm)),
+                handoff_ms=dict(p50=pct(tho, 50), p95=pct(tho, 95), n=len(tho),
+                                per_round=round(len(tho) / max(1, rounds), 2)),
+                L1_ms_legacy=dict(p50=pct(t1_raw, 50), p95=pct(t1_raw, 95), n=len(t1_raw)),
+                L10_ms_legacy=dict(p50=pct(t10_raw, 50), p95=pct(t10_raw, 95), n=len(t10_raw)),
                 final_pos=th.pos, wrapped=th.pos > th.max_len)
 
 
@@ -90,12 +114,32 @@ def decompose(L, lens, pad_min):
     return out
 
 
-def replay_estimate(steps, t_graph, t_lm, lens, pad_min):
-    """steps: [{'L','n1'}]; t_graph: {L: sec}; returns per-step chunk ms list."""
-    res = []
+def step_graphs(s, lens, pad_min):
+    """Graph lengths run for one golden decision step: its L-token forward, then n1 single-token forwards."""
+    return decompose(int(s['L']), lens, pad_min) + [1] * int(s['n1'])
+
+
+def count_handoffs(steps, lens, pad_min):
+    """Graph switches per step (stateful thinkers hand the state over on every switch), including the switch from
+    the previous step's last graph.  Steps are taken in order (one item after another)."""
+    out, prev = [], None
     for s in steps:
+        g = step_graphs(s, lens, pad_min)
+        n = sum(1 for a, b in zip(g, g[1:]) if a != b) + (1 if prev is not None and g[0] != prev else 0)
+        out.append(n)
+        prev = g[-1]
+    return out
+
+
+def replay_estimate(steps, t_graph, t_lm, lens, pad_min, t_handoff=0.0):
+    """steps: [{'L','n1'}]; t_graph: {L: sec}; returns per-step chunk ms list.
+    t_handoff (LIV-007): cost of one state handoff, added once per graph switch (count_handoffs)."""
+    res = []
+    hand = count_handoffs(steps, lens, pad_min) if t_handoff else [0] * len(steps)
+    for s, nh in zip(steps, hand):
         ms = sum(t_graph[g] for g in decompose(int(s['L']), lens, pad_min)) + t_lm
         ms += int(s['n1']) * (t_graph[1] + t_lm)
+        ms += nh * t_handoff
         res.append(ms)
     return res
 
@@ -188,24 +232,36 @@ def main():
         res['speed'] = sp
         t10, t1, tl = sp['L10_ms']['p50'], sp['L1_ms']['p50'], sp['lm_head_ms']['p50']
         t10p, t1p, tlp = sp['L10_ms']['p95'], sp['L1_ms']['p95'], sp['lm_head_ms']['p95']
+        r10, r1 = sp['L10_ms_legacy']['p50'], sp['L1_ms_legacy']['p50']
+        r10p, r1p = sp['L10_ms_legacy']['p95'], sp['L1_ms_legacy']['p95']
+        ho, hop = sp['handoff_ms']['p50'] or 0.0, sp['handoff_ms']['p95'] or 0.0
         n1_p50 = prof['p50'] if prof else n1
         est = dict(n1_p50=n1_p50, n1_p95=n1,
-                   chunk_ms_typical_legacy=round(t10 + (n1_p50 + 1) * (t1 + tl), 1),
-                   chunk_ms_p95_legacy=round(t10p + (n1 + 1) * (t1p + tlp), 1),
-                   tok_per_s=round(1000.0 / (t1 + tl), 1) if t1 else None)
+                   chunk_ms_typical_legacy=round(r10 + (n1_p50 + 1) * (r1 + tl), 1),
+                   chunk_ms_p95_legacy=round(r10p + (n1 + 1) * (r1p + tlp), 1),
+                   tok_per_s=round(1000.0 / (t1 + tl), 1) if t1 else None,
+                   handoff_ms_p50=ho, handoff_ms_p95=hop)
         est['G1_legacy'] = 'PASS' if est['chunk_ms_p95_legacy'] < G1_LIMIT_MS else 'FAIL'
         steps = [s for it in prof_items.values() for s in it.get('steps', [])]
         if steps:
             Lmax = max(th.lens)
-            g50 = {1: t1, Lmax: t10}
-            g95 = {1: t1p, Lmax: t10p}
-            r50 = replay_estimate(steps, g50, tl, [1, Lmax], th.pad_min)
-            r95 = replay_estimate(steps, g95, tlp, [1, Lmax], th.pad_min)
+            lens = [1, Lmax]
+            r50 = replay_estimate(steps, {1: t1, Lmax: t10}, tl, lens, th.pad_min, ho)
+            r95 = replay_estimate(steps, {1: t1p, Lmax: t10p}, tlp, lens, th.pad_min, hop)
+            # LIV-003a..006 replay: handoff hidden inside the L1/L10 samples (L1 p95 x n1 over-counts it on GPU)
+            l50 = replay_estimate(steps, {1: r1, Lmax: r10}, tl, lens, th.pad_min)
+            l95 = replay_estimate(steps, {1: r1p, Lmax: r10p}, tlp, lens, th.pad_min)
+            nh = count_handoffs(steps, lens, th.pad_min) if (sp['handoff_ms']['n'] or 0) else [0]
             est.update(replay_steps=len(steps),
                        chunk_ms_replay_p50=round(float(np.percentile(r50, 50)), 1),
                        chunk_ms_replay_p95=round(float(np.percentile(r95, 95)), 1),
-                       chunk_ms_replay_max=round(float(max(r95)), 1))
+                       chunk_ms_replay_max=round(float(max(r95)), 1),
+                       replay_handoffs_per_step=round(float(np.mean(nh)), 2),
+                       chunk_ms_replay_p50_legacy=round(float(np.percentile(l50, 50)), 1),
+                       chunk_ms_replay_p95_legacy=round(float(np.percentile(l95, 95)), 1),
+                       chunk_ms_replay_max_legacy=round(float(max(l95)), 1))
             est['G1'] = 'PASS' if est['chunk_ms_replay_p95'] < G1_LIMIT_MS else 'FAIL'
+            est['G1_replay_legacy'] = 'PASS' if est['chunk_ms_replay_p95_legacy'] < G1_LIMIT_MS else 'FAIL'
             est['gate'] = 'replay'
         else:
             est['G1'], est['gate'] = est['G1_legacy'], 'legacy'

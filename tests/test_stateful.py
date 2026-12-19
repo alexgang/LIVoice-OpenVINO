@@ -78,3 +78,23 @@ def test_profile_step_stateful(sf_dir, tmp_path):
     assert r.returncode == 0, r.stderr[-2000:]
     j = json.loads(out.read_text(encoding='utf-8'))
     assert j['L']['1']['state_bytes'] == {'inputs': 0, 'outputs': 0}
+
+
+def test_g1_replay_handoff_fields(sf_dir, tmp_path):
+    """LIV-007: g1 on a stateful IR reports handoff separately and keeps the legacy replay numbers."""
+    gold = tmp_path / 'gold'
+    gold.mkdir()
+    prof = dict(n1_per_step=dict(p50=2, p95=3),
+                items=[dict(id='t', steps=[dict(L=25, n1=3), dict(L=21, n1=0), dict(L=10, n1=2)])])
+    (gold / 'g1_profile.json').write_text(json.dumps(prof))
+    out = tmp_path / 'g1.json'
+    r = subprocess.run([sys.executable, '-m', 'bench.g1_thinker', '--ir_dir', sf_dir, '--device', 'CPU',
+                        '--golden', str(gold), '--out', str(out), '--rounds', '4'], cwd=ROOT_M, capture_output=True,
+                       text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    j = json.loads(out.read_text(encoding='utf-8'))
+    sp, est = j['speed'], j['g1_estimate']
+    assert sp['handoff_ms']['n'] > 0 and sp['L1_ms_legacy']['n'] == sp['L1_ms']['n']
+    assert est['gate'] == 'replay' and est['replay_handoffs_per_step'] > 0
+    for k in ('chunk_ms_replay_p95', 'chunk_ms_replay_p95_legacy', 'G1', 'G1_replay_legacy', 'handoff_ms_p95'):
+        assert k in est
