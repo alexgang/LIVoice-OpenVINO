@@ -15,6 +15,10 @@ Graphs: one stateful IR per static length (default 1 and 16).  A forward of n to
 (Lmax pieces, an end-padded piece if the remainder >= pad_min, else single steps); end-padded tokens write the
 trash slot M.  Each graph keeps its own state variables -> when the piece length changes the state is handed over
 once (query_state -> set_state), counted in stats['handoffs'] / stats['handoff_sec'].
+LIV-009: on GPU that handoff copies the whole KV through the host (A: 470 MB, 123 ms).  `talker_dyn.xml`
+(export --dyn_len N) is ONE stateful graph with a bounded dynamic length 1..N: compile it with lens=('dyn',) and
+every step / prefill piece runs on the same request and the same device-resident state -> zero handoffs.  When
+'dyn' is compiled the static graphs are not used (pieces = exact chunks of <= N tokens, no end padding).
 
 NPU (plan risk: Qwen3-TTS-style NaN / no-EOS on NPU):
   * make_talker(..., device='NPU') runs talker_self_check() against an OV CPU f32 compile of the same IR
@@ -55,7 +59,9 @@ def compile_talker(ir_dir, device='GPU.0', lens=None, config=None, core=None, ca
     import openvino as ov
     core = core or ov.Core()
     meta = load_meta(ir_dir)
-    lens = tuple(sorted(lens or meta['lens']))
+    lens = tuple(lens or meta['lens'])
+    if 'dyn' in lens and not meta.get('dyn_len'):
+        raise ValueError(f'{ir_dir} has no talker_dyn.xml (export with --dyn_len N)')
     cfg = dict(config if config is not None else _default_config(device))
     if cache_dir:
         cfg.setdefault('CACHE_DIR', cache_dir)
@@ -63,9 +69,11 @@ def compile_talker(ir_dir, device='GPU.0', lens=None, config=None, core=None, ca
             'cache_dir': cache_dir, 'gen': 0}
     for L in lens:
         t0 = time.perf_counter()
-        comp['models'][L] = core.compile_model(os.path.join(ir_dir, f'talker_L{L}.xml'), device, cfg)
-        comp['compile_sec'][L] = round(time.perf_counter() - t0, 2)
-        log.info('talker L=%d compiled on %s in %.1fs', L, device, comp['compile_sec'][L])
+        name = 'talker_dyn.xml' if L == 'dyn' else f'talker_L{int(L)}.xml'
+        key = 'dyn' if L == 'dyn' else int(L)
+        comp['models'][key] = core.compile_model(os.path.join(ir_dir, name), device, cfg)
+        comp['compile_sec'][key] = round(time.perf_counter() - t0, 2)
+        log.info('talker L=%s compiled on %s in %.1fs', key, device, comp['compile_sec'][key])
     return comp
 
 
@@ -152,9 +160,11 @@ class OVTalkerDecodeGraph:
     def _bind(self):
         c = self.compiled
         self._gen = c['gen']
-        self.lens = sorted(c['models'])
-        self.requests = {L: m.create_infer_request() for L, m in c['models'].items()}
-        self.out_port = {L: next(p for p in m.outputs if 'hidden' in p.get_names()) for L, m in c['models'].items()}
+        self.dyn_len = int(self.meta['dyn_len']) if 'dyn' in c['models'] else 0
+        self.lens = ['dyn'] if self.dyn_len else sorted(c['models'])
+        models = {L: c['models'][L] for L in self.lens}
+        self.requests = {L: m.create_infer_request() for L, m in models.items()}
+        self.out_port = {L: next(p for p in m.outputs if 'hidden' in p.get_names()) for L, m in models.items()}
         self.active = None
         for L in self.lens:
             self.stats['steps'].setdefault(L, 0)
@@ -259,24 +269,32 @@ class OVTalkerDecodeGraph:
     def _piece(self, xs, cpos, L, nv):
         if self._gen != self.compiled['gen']:
             self._migrate()
+        key = L
+        if L == 'dyn':
+            L = nv
         if nv < L:
             xs = np.concatenate([xs, np.zeros((L - nv, xs.shape[1]), dtype=xs.dtype)], axis=0)
             self.stats['padded'] += 1
         feeds = self._feeds(cpos, L, nv)
         feeds['x'] = xs[None]
-        self._handoff(L)
-        req = self.requests[L]
+        self._handoff(key)
+        req = self.requests[key]
         t0 = time.perf_counter()
         req.infer(feeds)
-        self.stats['sec'][L] += time.perf_counter() - t0
-        self.stats['steps'][L] += 1
-        return np.array(req.get_tensor(self.out_port[L]).data[0, :nv], dtype=np.float32)
+        self.stats['sec'][key] += time.perf_counter() - t0
+        self.stats['steps'][key] += 1
+        return np.array(req.get_tensor(self.out_port[key]).data[0, :nv], dtype=np.float32)
+
+    def _plan(self, n):
+        if self.dyn_len:
+            return [('dyn', min(self.dyn_len, n - i)) for i in range(0, n, self.dyn_len)]
+        return plan_pieces(n, self.lens, self.pad_min)
 
     def _forward(self, x, cpos):
         dtype = x.dtype
         xs = x.detach().to(torch.float32).cpu().numpy()[0]
         outs, i = [], 0
-        for L, nv in plan_pieces(len(cpos), self.lens, self.pad_min):
+        for L, nv in self._plan(len(cpos)):
             h = self._piece(xs[i:i + nv], cpos[i:i + nv], L, nv)
             if not np.isfinite(h).all():
                 self.stats['nan_events'] += 1
@@ -332,14 +350,28 @@ class OVTalkerBridge:
 
 
 # ---------------------------------------------------------------------------------- NPU self-check / fallback
-def talker_self_check(compiled, ref_compiled, steps=40, cos_min=0.98, cond_len=8, seed=0, eos_rank_max=3):
+def _eos_z(logits, allowed, eos):
+    """EOS logit standardised over the allowed (speech + EOS) logits: position of EOS in the distribution."""
+    v = logits[allowed]
+    return float((logits[eos] - v.mean()) / (v.std() + 1e-9))
+
+
+def talker_self_check(compiled, ref_compiled, steps=40, cos_min=0.98, cond_len=8, seed=0, eos_rank_max=3,
+                      eos_z_tol=0.5):
     """Deterministic probe ([sos] + cond + [task], then greedy finalize-mode decoding teacher-forced with the
     reference's tokens) on the target compile vs an OV CPU f32 compile of the same IR.  Fails on non-finite hidden,
-    hidden cosine < cos_min, or when the reference emits EOS and the target ranks EOS worse than eos_rank_max."""
+    hidden cosine < cos_min, or a wrong EOS behaviour.
+
+    EOS criterion (LIV-009): the old rule only fired when the reference itself emitted EOS inside `steps`, which a
+    random probe never does (LIV-007: never active).  Now EVERY step compares the EOS logit standardised over the
+    allowed logits (z = (l_eos - mean) / std) between device and reference: max |z_dev - z_ref| must stay
+    <= eos_z_tol (a device that suppresses or spuriously boosts EOS -- the Qwen3-TTS NPU failure mode: no EOS, runs
+    to the cap -- shifts z long before a reference EOS would appear).  The old rank rule is kept for the case where
+    the reference does emit EOS.  The head rows come from each compile's own IR dir (normally identical)."""
     meta = compiled['meta']
-    ir = compiled['ir_dir']
-    emb = np.load(os.path.join(ir, 'speech_embedding.npy')).astype(np.float32)
-    head = np.load(os.path.join(ir, 'speech_head.npy')).astype(np.float32)
+    emb = np.load(os.path.join(compiled['ir_dir'], 'speech_embedding.npy')).astype(np.float32)
+    head = np.load(os.path.join(compiled['ir_dir'], 'speech_head.npy')).astype(np.float32)
+    head_ref = np.load(os.path.join(ref_compiled['ir_dir'], 'speech_head.npy')).astype(np.float32)
     n_speech, eos = int(meta['speech_token_size']), int(meta['eos_token'])
     allowed = np.full(head.shape[0], False)
     allowed[:n_speech] = True
@@ -350,7 +382,7 @@ def talker_self_check(compiled, ref_compiled, steps=40, cos_min=0.98, cond_len=8
     cond = rng.standard_normal((cond_len, emb.shape[1])).astype(np.float32)
     x0 = np.concatenate([emb[[meta['sos_token']]], cond, emb[[meta['task_token']]]])[None]
     rep = dict(ok=False, device=compiled['device'], steps=0, finite=True, reason='')
-    cs, agree = [], []
+    cs, agree, zr, zg = [], [], [], []
     t0 = time.perf_counter()
     try:
         hg = g.prefill(torch.from_numpy(x0))[0, -1].numpy()
@@ -360,7 +392,10 @@ def talker_self_check(compiled, ref_compiled, steps=40, cos_min=0.98, cond_len=8
                 rep.update(finite=False, reason=f'non-finite hidden at step {i}')
                 break
             cs.append(float(hg @ hr / (np.linalg.norm(hg) * np.linalg.norm(hr) + 1e-9)))
-            lr, lg = np.where(allowed, head @ hr, -np.inf), np.where(allowed, head @ hg, -np.inf)
+            lr_raw, lg_raw = head_ref @ hr, head @ hg
+            zr.append(_eos_z(lr_raw, allowed, eos))
+            zg.append(_eos_z(lg_raw, allowed, eos))
+            lr, lg = np.where(allowed, lr_raw, -np.inf), np.where(allowed, lg_raw, -np.inf)
             tr, tg = int(lr.argmax()), int(lg.argmax())
             agree.append(tr == tg)
             rep['steps'] = i + 1
@@ -375,10 +410,17 @@ def talker_self_check(compiled, ref_compiled, steps=40, cos_min=0.98, cond_len=8
     rep['cos_min'] = round(min(cs), 5) if cs else None
     rep['cos_mean'] = round(float(np.mean(cs)), 5) if cs else None
     rep['top1_agree'] = round(float(np.mean(agree)), 4) if agree else None
+    if zr:
+        dz = np.abs(np.asarray(zg) - np.asarray(zr))
+        rep.update(eos_z_err_max=round(float(dz.max()), 4), eos_z_err_mean=round(float(dz.mean()), 4),
+                   eos_z_ref_mean=round(float(np.mean(zr)), 3), eos_z_dev_mean=round(float(np.mean(zg)), 3),
+                   eos_z_tol=eos_z_tol)
     rep['sec'] = round(time.perf_counter() - t0, 2)
     if rep['finite'] and not rep['reason']:
         if rep['cos_min'] is None or rep['cos_min'] < cos_min:
             rep['reason'] = f'cos_min {rep["cos_min"]} < {cos_min}'
+        elif rep.get('eos_z_err_max', 0.0) > eos_z_tol:
+            rep['reason'] = f'EOS logit z differs by {rep["eos_z_err_max"]} > {eos_z_tol} (device suppresses/boosts EOS)'
         elif 'ref_eos_step' in rep and rep['dev_eos_rank'] > eos_rank_max:
             rep['reason'] = f'reference emits EOS at step {rep["ref_eos_step"]}, device ranks it {rep["dev_eos_rank"]}'
         else:

@@ -6,6 +6,9 @@ CLI (A machine, .venv_export):
 
 Writes
     talker_L{L}.xml/.bin    one stateful graph per static length (KV = ReadValue/Assign, M+1 slots, slot M = trash)
+    talker_dyn.xml/.bin     (--dyn_len N, LIV-009) ONE stateful graph whose length L is dynamic in [1, N]: steps and
+                            prefill pieces share the same device-resident state -> no L1<->L16 state handoff at all
+                            (GPU/CPU; NPU needs static shapes and keeps the per-length graphs)
     bridge.xml/.bin         [1,Tb,Dthinker] x2 -> [1,Tb,Dtalker]   (per token; host chunks/pads)
     speech_embedding.npy    talker speech-token embedding table (fp16; sos/task/feedback embeddings on the host)
     speech_head.npy         llm_decoder weight (fp16; host logits for the NPU self-check)
@@ -30,7 +33,8 @@ from export.export_thinker import _boundary_f32, _compress  # noqa: E402
 from export.talker_step import BridgeOV, TalkerStepOV  # noqa: E402
 
 
-def _convert(module, example, in_names, out_names, stateful_pairs=None, weights=None):
+def _convert(module, example, in_names, out_names, stateful_pairs=None, weights=None, dyn=None):
+    """dyn: {input name: (axis, lo, hi)} -> that axis becomes a bounded dynamic dimension, others stay static."""
     import openvino as ov
     with torch.no_grad():
         m = ov.convert_model(module, example_input=example)
@@ -38,7 +42,14 @@ def _convert(module, example, in_names, out_names, stateful_pairs=None, weights=
         p.get_tensor().set_names({n})
     for p, n in zip(m.outputs, out_names):
         p.get_tensor().set_names({n})
-    m.reshape({n: ov.PartialShape(list(t.shape)) for n, t in zip(in_names, example)})
+    shapes = {}
+    for n, t in zip(in_names, example):
+        dims = [ov.Dimension(int(v)) for v in t.shape]
+        if dyn and n in dyn:
+            ax, lo, hi = dyn[n]
+            dims[ax] = ov.Dimension(lo, hi)
+        shapes[n] = ov.PartialShape(dims)
+    m.reshape(shapes)
     m = _boundary_f32(m)
     if stateful_pairs:
         from openvino._offline_transformations import apply_make_stateful_transformation
@@ -49,7 +60,7 @@ def _convert(module, example, in_names, out_names, stateful_pairs=None, weights=
 
 
 def export_talker(talker, out_dir, lens=(1, 16), max_len=2048, bridge_len=16, weights='int8_asym',
-                  text_only=False, keep_dtype=False, log=print):
+                  text_only=False, keep_dtype=False, log=print, dyn_len=0):
     """talker: upstream SITalker (or any object with .decoder/.llm_decoder/.thinker_proj/.text_proj/.fusion and
     sos/eos/task/fill token ids + config.speech_token_size).  bridge parts are optional (bridge_len=0 skips)."""
     import openvino as ov
@@ -82,6 +93,17 @@ def export_talker(talker, out_dir, lens=(1, 16), max_len=2048, bridge_len=16, we
         ov.save_model(m, os.path.join(out_dir, f'talker_L{L}.xml'), compress_to_fp16=not w)
         sizes[f'talker_L{L}'] = round(os.path.getsize(os.path.join(out_dir, f'talker_L{L}.bin')) / 2**20, 1)
         log(f'talker_L{L}: {time.perf_counter() - t0:.1f}s, {sizes[f"talker_L{L}"]} MiB')
+    if dyn_len:
+        t0 = time.perf_counter()
+        Le = max(2, min(4, int(dyn_len)))           # trace with L>1 so no length is specialised away
+        ex = tuple(t.to(dt) if t.is_floating_point() else t for t in step.example_inputs(Le))
+        dyn = {'x': (1, 1, dyn_len), 'cos': (1, 1, dyn_len), 'sin': (1, 1, dyn_len), 'mask': (2, 1, dyn_len),
+               'slots': (0, 1, dyn_len)}
+        m = _convert(step, ex, step.input_names(), step.output_names(), step.state_pairs(), w, dyn)
+        ov.save_model(m, os.path.join(out_dir, 'talker_dyn.xml'), compress_to_fp16=not w)
+        sizes['talker_dyn'] = round(os.path.getsize(os.path.join(out_dir, 'talker_dyn.bin')) / 2**20, 1)
+        meta['dyn_len'] = int(dyn_len)
+        log(f'talker_dyn (L 1..{dyn_len}): {time.perf_counter() - t0:.1f}s, {sizes["talker_dyn"]} MiB')
     if bridge_len and getattr(talker, 'thinker_proj', None) is not None:
         br = BridgeOV(talker, text_only).eval()
         Din = int(talker.thinker_proj.up.in_features)
@@ -107,7 +129,10 @@ def main():
     ap.add_argument('--model_dir', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--lens', type=int, nargs='+', default=[1, 16])
-    ap.add_argument('--max_len', type=int, default=2048, help='upstream TalkerStreamState default (live_session)')
+    ap.add_argument('--max_len', type=int, default=2048,
+                    help='KV slots; upstream TalkerStreamState default 2048 (live_session); 1024 = LIV-009 option')
+    ap.add_argument('--dyn_len', type=int, default=0,
+                    help='also export talker_dyn.xml: one stateful graph with L dynamic in [1, N] (no handoff)')
     ap.add_argument('--bridge_len', type=int, default=16)
     ap.add_argument('--weights', default='int8_asym', choices=['int8_asym', 'int8_sym', 'fp16'])
     ap.add_argument('--dtype', default='float32', choices=['float32', 'bfloat16'])
@@ -118,7 +143,7 @@ def main():
     print(f'loaded in {time.perf_counter() - t0:.1f}s')
     text_only = getattr(model.config, 'cond_mode', 'full') == 'text_only'
     meta = export_talker(model.talker, a.out, a.lens, a.max_len, a.bridge_len, a.weights, text_only,
-                         keep_dtype=a.dtype != 'float32')
+                         keep_dtype=a.dtype != 'float32', dyn_len=a.dyn_len)
     try:
         import psutil
         meta['rss_mb'] = round(psutil.Process().memory_info().rss / 2**20, 1)

@@ -72,8 +72,10 @@ def talker():
 @pytest.fixture(scope='module')
 def ir(talker, tmp_path_factory):
     d = tmp_path_factory.mktemp('talker')
-    meta = export_talker(talker, str(d), lens=(1, 4), max_len=M, bridge_len=8, weights='fp16', log=lambda *_: None)
+    meta = export_talker(talker, str(d), lens=(1, 4), max_len=M, bridge_len=8, weights='fp16', log=lambda *_: None,
+                         dyn_len=5)
     assert meta['kv_slots'] == M + 1 and meta['lens'] == [1, 4] and meta['speech_token_size'] == 34
+    assert meta['dyn_len'] == 5
     return str(d)
 
 
@@ -286,3 +288,75 @@ def test_component_parity_talker(talker, ir, tmp_path):
         assert r.returncode == 0, r.stderr[-2000:]
         j = json.loads(out.read_text(encoding='utf-8'))
         assert j['compiled_lens'] == [int(lens)] and j['speed'][key]['n'] == 0 and j['speed']['handoffs'] == 0
+
+
+# ------------------------------------------------------------------------------------------------ LIV-009
+@pytest.mark.parametrize('mode', [(False, False), (True, True)], ids=['static', 'pin_sos'])
+def test_dyn_graph_matches_upstream_without_handoff(talker, ir, mode):
+    """talker_dyn.xml: one stateful graph, L dynamic in 1..5 -> same hidden as upstream, zero handoffs/padding."""
+    ring, pin = mode
+    comp = compile_talker(ir, 'CPU', lens=('dyn',))
+    assert list(comp['models']) == ['dyn']
+    ref = CpuGraph(talker, max_len=M, ring=ring, pin_sos=pin)
+    ov = OVTalkerDecodeGraph(compiled=comp, max_len=M, ring=ring, pin_sos=pin)
+    sched = SCHED if ring else [4, 1, 1, 3, 1, 1]
+    _drive(ref, ov, talker, sched, vis_at=(14, 20) if pin else None)
+    assert ov.stats['handoffs'] == 0 and ov.stats['padded'] == 0 and ov.stats['steps']['dyn'] >= len(sched)
+    ov.reset()
+    ref.reset()
+    _drive(ref, ov, talker, [7, 1, 1])                      # 7 > dyn_len: split into 5 + 2, still exact
+    with pytest.raises(ValueError):
+        compile_talker(_no_dyn_copy(ir), 'CPU', lens=('dyn',))
+
+
+def _no_dyn_copy(ir):
+    import json
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp()
+    for f in ('talker_meta.json', 'talker_L1.xml', 'talker_L1.bin'):
+        shutil.copy(f'{ir}/{f}', d)
+    m = json.load(open(f'{d}/talker_meta.json', encoding='utf-8'))
+    m.pop('dyn_len')
+    json.dump(m, open(f'{d}/talker_meta.json', 'w', encoding='utf-8'))
+    return d
+
+
+def test_parity_single_graph_modes(talker, ir):
+    """component_parity talker accuracy in the single-graph modes (--lens 4 = the A '--lens 16' mode, and dyn)."""
+    from bench import component_parity as cp
+    for lens in ((4,), ('dyn',)):
+        comp = compile_talker(ir, 'CPU', lens=lens)
+        acc = cp.talker_accuracy(comp, dict(talker=talker), dict(steps=30, prompt_len=5, seg_max=6),
+                                 np.random.default_rng(3))
+        assert acc['step']['cos_min'] > 0.999 and acc['prefill']['cos_min'] > 0.999, acc
+        assert acc['top1_agree'] == 1.0 and acc['handoffs'] == 0 and acc['ring_wrapped'], acc
+
+
+def test_smaller_max_len_identical_before_wrap(talker, tmp_path):
+    """--max_len 1024 vs 2048 (here 12 vs 24): bit-for-bit the same math while pos <= the smaller ring (masked
+    slots never contribute), which is where upstream's DualGraph keeps the active graph (switch at pos >= 600)."""
+    d2 = tmp_path / 'm24'
+    export_talker(talker, str(d2), lens=(1, 4), max_len=2 * M, bridge_len=0, weights='fp16', log=lambda *_: None)
+    a = OVTalkerDecodeGraph(compiled=compile_talker(str(d2), 'CPU'), ring=True, pin_sos=True)
+    ref = CpuGraph(talker, max_len=M, ring=True, pin_sos=True)
+    torch.manual_seed(2)
+    with torch.inference_mode():
+        for n in [4, 1, 1, 3, 1, 1, 1]:                      # pos 12 = M
+            x = torch.randn(1, n, D)
+            want = (ref.step(x) if n == 1 else ref.prefill(x)).clone()
+            torch.testing.assert_close(a.step(x) if n == 1 else a.prefill(x), want, atol=3e-3, rtol=3e-3)
+
+
+def test_self_check_eos_criterion_active(ir, tmp_path):
+    """LIV-009: the EOS rule fires without a reference EOS (device that pushes EOS down -> fail)."""
+    import shutil
+    rep = ot.talker_self_check(compile_talker(ir, 'CPU'), compile_talker(ir, 'CPU'))
+    assert rep['ok'] and rep['eos_z_err_max'] < 1e-3 and 'ref_eos_step' not in rep, rep
+    bad = tmp_path / 'bad'
+    shutil.copytree(ir, bad)
+    head = np.load(bad / 'speech_head.npy').astype(np.float32)
+    head[34] = -3.0 * head[34] - 0.5                                     # eos_token = 34
+    np.save(bad / 'speech_head.npy', head.astype(np.float16))
+    rep = ot.talker_self_check(compile_talker(str(bad), 'CPU'), compile_talker(ir, 'CPU'))
+    assert not rep['ok'] and 'EOS logit z' in rep['reason'] and rep['cos_min'] > 0.999, rep

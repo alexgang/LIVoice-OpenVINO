@@ -28,3 +28,55 @@ def load_si(model_dir, dtype='float32', keep=('audio', 'talker')):
         model.talker.decoder.layers = torch.nn.ModuleList()
     gc.collect()
     return model.eval()
+
+
+def cosy_path():
+    """sys.path for the vendored CosyVoice/Matcha code (as SI.attach_speech_decoder does).  cosyvoice.flow.flow
+    imports cosyvoice.utils.onnx -> onnxruntime at module level although Flow/HiFT inference never uses it; when
+    onnxruntime is absent (local tests) a stub module is installed so the import works."""
+    upstream_path()
+    vend = os.path.join(UPSTREAM, 'model', 'third_party')
+    if vend not in sys.path:
+        sys.path.insert(0, vend)
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        if 'cosyvoice.utils.onnx' not in sys.modules:      # import it once against a temporary stub, then drop
+            import types                                   # the stub (torch._dynamo probes find_spec later)
+            sys.modules['onnxruntime'] = types.ModuleType('onnxruntime')
+            try:
+                import cosyvoice.utils.onnx  # noqa: F401
+            finally:
+                sys.modules.pop('onnxruntime', None)
+
+
+def peak_rss_mb():
+    """Process peak working set (Windows peak_wset; elsewhere ru_maxrss), MiB."""
+    try:
+        import psutil
+        mi = psutil.Process().memory_info()
+        v = getattr(mi, 'peak_wset', None)
+        if v is None:
+            import resource
+            v = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        return round(v / 2**20, 1)
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def load_flow_hift(model_dir, keep=('flow', 'hift'), decoder_dir=None):
+    """Load ONLY the CosyVoice3 flow/HiFT of the merged checkpoint (never the 4B Thinker / Talker): the upstream
+    loader (model_si.load_cosy_flow_hift) on <model_dir>/speech_decoder (resolve_speech_decoder).  Note: that
+    upstream loader itself checks the pinned decoder files (scripts/checkpoint_sha256.txt) -- upstream behaviour,
+    nothing is reported.  Returns (flow or None, hift or None, decoder_dir, yaml)."""
+    cosy_path()
+    from model.model_si import load_cosy_flow_hift
+    from model.speech_decoder import resolve_speech_decoder
+    dec_dir, yaml = resolve_speech_decoder(model_dir, decoder_dir, None)
+    flow, hift = load_cosy_flow_hift(dec_dir, config_yaml=yaml, device='cpu')
+    if 'flow' not in keep:
+        flow = None
+    if 'hift' not in keep:
+        hift = None
+    gc.collect()
+    return flow, hift, dec_dir, yaml

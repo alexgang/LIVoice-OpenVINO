@@ -20,6 +20,28 @@ Speed (OV only, synthetic inputs; hold MACHINE_LOCK and pass --timing_valid):
   talker:  step (L=1) / prefill / bridge wall times; state handoff between graph lengths timed separately and
            removed from step/prefill samples; real-time margin = 40 ms (25 Hz speech tokens) / step p95.
 NPU talker: talker_self_check against OV CPU f32 is run and reported (bench does not fall back).
+
+LIV-009 (implementation in bench/vocoder_parity.py; reference = upstream torch CPU fp32 through upstream's own
+SI decode methods / SlidingSpeechDecoder / BoundedCausalHiFT):
+    python -m bench.component_parity flow --ir_dir ir/flow_fp16 --device GPU.0 --model_dir M --out r.json \
+        [--buckets 200 400 ... | --buckets dyn] [--precision f16|f32] [--pre_device CPU] [--ode_steps 5]
+        [--n_tokens 200] [--prompt_len 50] [--flow_calls 30] [--context_tokens 250] [--skip_acc | --skip_speed]
+      acc: every call of the upstream streaming schedule (hop 25->50->100, lookahead 3, prompt) + one offline
+           finalize call: new-mel cos / centered cos / L1 / max |diff|.  speed: live window shapes (2 s prompt,
+           left context <= 10 s, hop 25/50/100): flow_call_ms p50/p95/max, by bucket, ms per audio second.
+    python -m bench.component_parity hift --ir_dir ir/hift_fp16 --device GPU.0 --model_dir M --out r.json \
+        [--buckets ...|dyn] [--precision f16|f32] [--hift_frames 1500] [--block_frames 96] [--save_wav DIR]
+      (--model_dir is always needed: the torch generator supplies the host parts: f0 fp64, source, STFT)
+      acc: BoundedCausalHiFT(torch) vs BoundedCausalHiFT(OV) on the same mel blocks (rolling 10 s context, crops)
+           + offline 10 s inference: SNR dB, log-spectral distance dB.  speed: feed_ms per 96-frame block.
+    python -m bench.component_parity frontend --model_dir M (or --decoder_dir D) --items results/liv002_items.jsonl
+        --out r.json [--vad] : OV CPU campplus.onnx / speech_tokenizer_v3.onnx (/ silero onnx) vs upstream
+        onnxruntime classes: x-vector cos, token agreement, prompt mel diff, VAD score diff; ms per 2 s / 10 s clip.
+    python -m bench.component_parity vocode --flow_ir ir/flow_fp16 --hift_ir ir/hift_fp16 --device GPU.0 \
+        --model_dir M --tokens_jsonl results/liv002_golden/upstream/results.jsonl --items results/liv002_items.jsonl
+        --item_ids en2zh_01 ... --save_wav results/liv009_wav [--golden_wav_dir results/liv002_golden/upstream]
+      real speech tokens (upstream torch Talker output recorded by LIV-002) -> OV vs torch Flow+HiFT, offline
+      (SI.decode_speech, = golden wav path) and live (SlidingSpeechDecoder, 48 tokens/feed); SNR/LSD; wavs.
 """
 import argparse
 import json
@@ -307,6 +329,14 @@ def talker_speed(comp, opt, rng, bridge=None):
     return sp
 
 
+def _sorted_lens(keys):
+    return sorted(keys, key=lambda k: (isinstance(k, str), k if isinstance(k, int) else 0))
+
+
+def _lens_arg(v):
+    return v if v == 'dyn' else int(v)
+
+
 def run_talker(opt, ref=None, rng=None, core=None):
     """opt: ir_dir, device, config, steps, prompt_len, skip_acc, skip_speed, self_check."""
     import openvino as ov
@@ -315,11 +345,11 @@ def run_talker(opt, ref=None, rng=None, core=None):
     core = core or ov.Core()
     t0 = time.perf_counter()
     comp = compile_talker(opt['ir_dir'], opt['device'], lens=opt.get('lens'), config=opt.get('config'), core=core)
-    res = dict(component='talker', compiled_lens=sorted(comp['models']),
+    res = dict(component='talker', compiled_lens=_sorted_lens(comp['models']),
                compile_sec=dict(comp['compile_sec'], total=round(time.perf_counter() - t0, 2)))
     meta = comp['meta']
-    res['meta'] = {k: meta[k] for k in ('max_len', 'lens', 'num_layers', 'hidden_size', 'num_key_value_heads',
-                                        'head_dim', 'weights') if k in meta}
+    res['meta'] = {k: meta[k] for k in ('max_len', 'lens', 'dyn_len', 'num_layers', 'hidden_size',
+                                        'num_key_value_heads', 'head_dim', 'weights') if k in meta}
     bridge = None
     if meta.get('bridge'):
         t0 = time.perf_counter()
@@ -342,6 +372,81 @@ def run_talker(opt, ref=None, rng=None, core=None):
     return res
 
 
+# ============================================================================== flow / hift / frontend / vocode
+def _decoder_dir(a):
+    if a.decoder_dir:
+        return a.decoder_dir
+    from export.upstream_load import cosy_path
+    cosy_path()
+    from model.speech_decoder import resolve_speech_decoder
+    return resolve_speech_decoder(a.model_dir, None, None)[0]
+
+
+def _wav_list(a, sr=16000):
+    from bench.vocoder_parity import load_wav
+    paths = a.wav or (_wavs_from_items(a.items, a.item_ids) if a.items else [])
+    return [load_wav(p, sr) for p in paths], [os.path.basename(p) for p in paths]
+
+
+def _run_decoder_component(a, opt, out, rng, core):
+    from bench import vocoder_parity as vp
+    from export.upstream_load import load_flow_hift, peak_rss_mb
+    if a.component == 'flow':
+        ref = None
+        if not a.skip_acc:
+            t0 = time.perf_counter()
+            ref, _, _, _ = load_flow_hift(a.model_dir, keep=('flow',), decoder_dir=a.decoder_dir)
+            out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
+        res = vp.run_flow(opt, ref, rng, core)
+    elif a.component == 'hift':
+        t0 = time.perf_counter()
+        _, hift, _, _ = load_flow_hift(a.model_dir, keep=('hift',), decoder_dir=a.decoder_dir)
+        out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
+        res = vp.run_hift(opt, hift, None, rng, core)
+    elif a.component == 'frontend':
+        d = _decoder_dir(a)
+        wavs, names = _wav_list(a)
+        if not wavs:
+            raise SystemExit('frontend needs --items or --wav')
+        out['wavs'] = names
+        ref = {}
+        if not a.skip_acc:
+            from inference.infer_s2st import CampplusSpeaker
+            from inference.source_prompt import SourcePrompt
+            ref['campplus'] = CampplusSpeaker(os.path.join(d, 'campplus.onnx'))
+            ref['prompter'] = SourcePrompt(os.path.join(d, 'speech_tokenizer_v3.onnx'))
+            if a.vad:
+                try:
+                    from inference.silero_vad import SileroFrameVad
+                    ref['vad'] = SileroFrameVad()
+                except Exception as e:                       # noqa: BLE001
+                    out['vad_ref_skipped'] = repr(e)
+        fo = dict(opt, campplus=os.path.join(d, 'campplus.onnx'), tokenizer=os.path.join(d, 'speech_tokenizer_v3.onnx'),
+                  vad=a.vad)
+        res = vp.run_frontend(fo, wavs, ref, core)
+    else:                                                           # vocode
+        from runtime.ov_flow import OVFlow
+        from runtime.ov_frontend import OVCampPlus, OVSourcePrompt
+        from runtime.ov_hift import OVHiFT
+        if not (a.flow_ir and a.hift_ir and a.tokens_jsonl):
+            raise SystemExit('vocode needs --flow_ir --hift_ir --tokens_jsonl')
+        flow, hift, d, _ = load_flow_hift(a.model_dir, decoder_dir=a.decoder_dir)
+        rows = vp.read_token_rows(a.tokens_jsonl, a.items, set(a.item_ids) if a.item_ids else None)
+        if not rows:
+            raise SystemExit(f'no rows with speech_tokens in {a.tokens_jsonl}')
+        t0 = time.perf_counter()
+        ov_pair = (OVFlow(a.flow_ir, a.device, pre_device=a.pre_device, buckets=a.buckets, config=opt['config'],
+                          core=core, precision=a.precision),
+                   OVHiFT(a.hift_ir, hift, a.device, buckets=a.buckets if a.buckets == 'dyn' else None,
+                          config=opt['config'], core=core, precision=a.precision))
+        out['compile_sec'] = round(time.perf_counter() - t0, 2)
+        fe = dict(campplus=OVCampPlus(os.path.join(d, 'campplus.onnx'), core=core),
+                  prompter=OVSourcePrompt(os.path.join(d, 'speech_tokenizer_v3.onnx'), core=core))
+        res = vp.run_vocode(opt, flow, hift, rows, fe, ov_pair)
+    res['peak_rss_mb'] = peak_rss_mb()
+    return res
+
+
 # ============================================================================== CLI
 def _wavs_from_items(path, ids):
     rows = [json.loads(line) for line in open(path, encoding='utf-8') if line.strip()]
@@ -352,8 +457,8 @@ def _wavs_from_items(path, ids):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('component', choices=['encoder', 'talker'])
-    ap.add_argument('--ir_dir', required=True)
+    ap.add_argument('component', choices=['encoder', 'talker', 'flow', 'hift', 'frontend', 'vocode'])
+    ap.add_argument('--ir_dir', default=None)
     ap.add_argument('--device', default='NPU')
     ap.add_argument('--out', required=True)
     ap.add_argument('--model_dir', default=None, help='needed for accuracy (upstream torch reference)')
@@ -373,12 +478,37 @@ def main():
     # talker
     ap.add_argument('--steps', type=int, default=400)
     ap.add_argument('--prompt_len', type=int, default=50)
-    ap.add_argument('--lens', type=int, nargs='+', default=None,
-                    help='compile only these exported lengths, e.g. 1 (prefill as single steps, no handoff) or 16 '
-                         '(steps end-padded, no handoff); default = all exported')
+    ap.add_argument('--lens', type=_lens_arg, nargs='+', default=None,
+                    help='compile only these exported lengths, e.g. 1 (prefill as single steps, no handoff), 16 '
+                         '(steps end-padded, no handoff) or dyn (talker_dyn.xml: one dynamic-length stateful graph, '
+                         'no handoff, no padding); default = all exported static lengths')
     ap.add_argument('--bridge_device', default=None)
     ap.add_argument('--no_self_check', action='store_true')
+    # flow / hift / frontend / vocode (LIV-009)
+    ap.add_argument('--buckets', nargs='+', default=None, help='static length buckets, or "dyn"')
+    ap.add_argument('--precision', default=None, choices=['f16', 'f32'], help='INFERENCE_PRECISION_HINT')
+    ap.add_argument('--pre_device', default='CPU', help='flow_pre graph device')
+    ap.add_argument('--ode_steps', type=int, default=5)
+    ap.add_argument('--n_tokens', type=int, default=200)
+    ap.add_argument('--flow_calls', type=int, default=30)
+    ap.add_argument('--context_tokens', type=int, default=250)
+    ap.add_argument('--hift_frames', type=int, default=1500)
+    ap.add_argument('--hift_speed_frames', type=int, default=3000)
+    ap.add_argument('--block_frames', type=int, default=96)
+    ap.add_argument('--save_wav', default=None, help='directory for wavs (hift / vocode)')
+    ap.add_argument('--decoder_dir', default=None, help='default <model_dir>/speech_decoder')
+    ap.add_argument('--vad', action='store_true', help='frontend: also the silero VAD onnx (pip silero-vad)')
+    ap.add_argument('--reps', type=int, default=10)
+    ap.add_argument('--flow_ir', default=None)
+    ap.add_argument('--hift_ir', default=None)
+    ap.add_argument('--tokens_jsonl', default=None)
+    ap.add_argument('--golden_wav_dir', default=None)
+    ap.add_argument('--no_live', action='store_true')
     a = ap.parse_args()
+    if a.buckets and a.buckets != ['dyn']:
+        a.buckets = [int(b) for b in a.buckets]
+    elif a.buckets == ['dyn']:
+        a.buckets = 'dyn'
     import openvino as ov
     core = ov.Core()
     cfg, info = compile_config(core, a.device, turbo=not a.no_turbo, cache_dir=a.cache_dir)
@@ -387,10 +517,18 @@ def main():
                timing_valid=a.timing_valid, rss_start_mb=rss_mb(), **info)
     rng = np.random.default_rng(a.seed)
     need_ref = not a.skip_acc
-    if need_ref and not a.model_dir:
-        raise SystemExit('accuracy needs --model_dir (or pass --skip_acc)')
+    if (need_ref or a.component in ('hift', 'vocode')) and not (a.model_dir or a.component == 'frontend'):
+        raise SystemExit(f'{a.component} needs --model_dir (accuracy reference / HiFT host parts)')
+    if a.component in ('encoder', 'talker', 'flow', 'hift') and not a.ir_dir:
+        raise SystemExit('--ir_dir is required')
     opt = dict(vars(a), config=cfg)
-    if a.component == 'encoder':
+    if a.precision:
+        opt['config'] = dict(cfg, INFERENCE_PRECISION_HINT=a.precision)
+    elif a.device == 'CPU' and a.component in ('flow', 'hift', 'vocode'):
+        opt['config'] = dict(cfg, INFERENCE_PRECISION_HINT='f32')
+    if a.component in ('flow', 'hift', 'frontend', 'vocode'):
+        res = _run_decoder_component(a, opt, out, rng, core)
+    elif a.component == 'encoder':
         ref, mel = None, None
         if need_ref:
             from export.upstream_load import load_si

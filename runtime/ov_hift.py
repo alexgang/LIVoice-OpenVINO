@@ -1,0 +1,164 @@
+"""OVHiFT: CosyVoice3 CausalHiFTGenerator with the conv body on OpenVINO (LIV-009).
+
+Drop-in for the `hift` object of `model_si.speech_decoder[1]`, used by
+  * inference/hift_stream.py::BoundedCausalHiFT (live path, SlidingSpeechDecoder): it reads hift.m_source
+    (.l_sin_gen state/tables, l_linear, l_tanh), hift.f0_upsamp, hift.f0_predictor (run in float64),
+    hift.sampling_rate and calls hift.decode(x=mel, s=source, finalize=...);
+  * SI._hift_infer / _stream_decode_speech_impl (offline): hift.inference(speech_feat, finalize).
+All of that state handling stays on the host exactly as upstream (F0 phase, absolute noise position, crops);
+only `decode`'s conv body runs on OV (export/hift_step.py).  The torch generator passed in supplies the host
+parts (small: f0_predictor + source module + STFT window; its sine/noise tables are random at construction
+time, so they must come from the same in-process object the rest of the pipeline uses).
+
+decode(x [1,80,T], s [1,1,T*480], finalize):
+    host: s -> _stft (torch, as upstream) -> [1,n_fft+2,T*up+1]; streaming trims look_right*up frames;
+    OV:   body(x end-padded to the bucket, s_stft end-padded) -> conv_post activations;
+    host: keep the valid frames, magnitude = exp(.[:n_fft/2+1]), phase = sin(.[n_fft/2+1:]), _istft (torch),
+          streaming trims up*hop samples, clamp(+-audio_limit).
+Buckets: static T buckets compiled by reshape (lazy above the largest, rounded to bucket_step), or 'dyn'.
+"""
+import json
+import logging
+import math
+import os
+import time
+
+import numpy as np
+import torch
+
+log = logging.getLogger('livoice_ov.hift')
+
+
+def load_meta(ir_dir):
+    with open(os.path.join(ir_dir, 'hift_meta.json'), encoding='utf-8') as f:
+        return json.load(f)
+
+
+def default_config(device, precision=None):
+    cfg = {'PERFORMANCE_HINT': 'LATENCY'}
+    if device == 'CPU':
+        cfg['INFERENCE_PRECISION_HINT'] = 'f32'
+    if precision:
+        cfg['INFERENCE_PRECISION_HINT'] = precision
+    return cfg
+
+
+class OVHiFT:
+    def __init__(self, ir_dir, hift, device='GPU.0', buckets=None, config=None, core=None, precision=None,
+                 bucket_step=128):
+        import openvino as ov
+        self.core = core or ov.Core()
+        self.ir_dir = ir_dir
+        self.meta = load_meta(ir_dir)
+        self._hift = hift
+        self.device = device
+        self.cfg = dict(config) if config is not None else default_config(device, precision)
+        if precision and config is not None:
+            self.cfg['INFERENCE_PRECISION_HINT'] = precision
+        self.model = self.core.read_model(os.path.join(ir_dir, 'hift.xml'))
+        self.up = int(self.meta['up'])
+        self.n_fft = int(self.meta['n_fft'])
+        self.hop = int(self.meta['hop_len'])
+        self.look_right = int(self.meta['conv_pre_look_right'])
+        self.audio_limit = float(self.meta['audio_limit'])
+        if int(hift.istft_params['n_fft']) != self.n_fft or int(hift.conv_pre_look_right) != self.look_right:
+            raise ValueError('torch hift does not match the exported IR (n_fft / conv_pre_look_right)')
+        self.dyn = buckets == 'dyn'
+        self.buckets = [] if self.dyn else sorted(int(b) for b in (buckets or self.meta.get('buckets') or [256]))
+        self.bucket_step = int(bucket_step)
+        self.compiled, self.requests, self.compile_sec = {}, {}, {}
+        self.stats = dict(calls=0, sec=0.0, host_sec=0.0, by_bucket={}, lazy_compiles=0)
+        if self.dyn:
+            self._compile('dyn')
+        else:
+            for b in self.buckets:
+                self._compile(b)
+
+    def __getattr__(self, name):                 # host parts / attributes from the torch generator
+        if name.startswith('__') or name == '_hift':
+            raise AttributeError(name)
+        return getattr(self._hift, name)
+
+    # ---------------------------------------------------------------- compile
+    def _compile(self, key):
+        import openvino as ov
+        t0 = time.perf_counter()
+        if key != 'dyn':
+            self.model.reshape({'x': ov.PartialShape([1, self.meta['n_mel'], key]),
+                                's_stft': ov.PartialShape([1, self.n_fft + 2, key * self.up + 1])})
+        cm = self.core.compile_model(self.model, self.device, self.cfg)
+        self.compiled[key] = cm
+        self.requests[key] = cm.create_infer_request()
+        self.compile_sec[key] = round(time.perf_counter() - t0, 2)
+        log.info('hift %s compiled on %s in %.1fs', key, self.device, self.compile_sec[key])
+
+    def bucket_for(self, T):
+        if self.dyn:
+            return 'dyn'
+        for b in self.buckets:
+            if T <= b:
+                return b
+        b = int(math.ceil(T / self.bucket_step) * self.bucket_step)
+        log.warning('hift length %d above the largest bucket -> compiling %d', T, b)
+        self.buckets = sorted(self.buckets + [b])
+        self._compile(b)
+        self.stats['lazy_compiles'] += 1
+        return b
+
+    # ---------------------------------------------------------------- upstream API
+    def decode(self, x, s=None, finalize=True):
+        h = self._hift
+        t0 = time.perf_counter()
+        T = int(x.shape[2])
+        s = torch.zeros(1, 1, 0) if s is None else s
+        sr, si = h._stft(s.squeeze(1).to(torch.float32))
+        if finalize is True:
+            tv = T
+        else:
+            tv = T - self.look_right
+            cut = self.up * self.look_right
+            sr, si = sr[:, :, :-cut], si[:, :, :-cut]
+        s_stft = torch.cat([sr, si], dim=1).numpy()
+        nf = tv * self.up + 1
+        if s_stft.shape[2] != nf:
+            raise RuntimeError(f'source STFT frames {s_stft.shape[2]} != {nf} for {T} mel frames')
+        key = self.bucket_for(T)
+        Tb = T if key == 'dyn' else key
+        xb = np.zeros((1, x.shape[1], Tb), np.float32)
+        xb[..., :T] = x.detach().to(torch.float32).cpu().numpy()
+        sb = np.zeros((1, self.n_fft + 2, Tb * self.up + 1), np.float32)
+        sb[..., :nf] = s_stft
+        req = self.requests[key]
+        t1 = time.perf_counter()
+        req.infer({'x': xb, 's_stft': sb})
+        t2 = time.perf_counter()
+        y = torch.from_numpy(np.array(req.get_tensor('y').data[:, :, :nf], dtype=np.float32))
+        k = self.n_fft // 2 + 1
+        wav = h._istft(torch.exp(y[:, :k, :]), torch.sin(y[:, k:, :]))
+        if finalize is False:
+            wav = wav[:, :-int(self.up * self.hop)]
+        wav = torch.clamp(wav, -self.audio_limit, self.audio_limit)
+        t3 = time.perf_counter()
+        self.stats['calls'] += 1
+        self.stats['sec'] += t2 - t1
+        self.stats['host_sec'] += (t1 - t0) + (t3 - t2)
+        bb = self.stats['by_bucket'].setdefault(str(key), [0, 0.0])
+        bb[0] += 1
+        bb[1] += t2 - t1
+        return wav.to(x.dtype)
+
+    @torch.inference_mode()
+    def inference(self, speech_feat, finalize=True):
+        """= CausalHiFTGenerator.inference with decode on OV (f0 float64 + source on the host)."""
+        h = self._hift
+        h.f0_predictor.to(torch.float64)
+        f0 = h.f0_predictor(speech_feat.to(torch.float64), finalize=finalize).to(speech_feat)
+        s = h.f0_upsamp(f0[:, None]).transpose(1, 2)
+        s, _, _ = h.m_source(s)
+        s = s.transpose(1, 2)
+        if finalize is True:
+            wav = self.decode(x=speech_feat, s=s, finalize=finalize)
+        else:
+            wav = self.decode(x=speech_feat[:, :, :-h.f0_predictor.condnet[0].causal_padding], s=s,
+                              finalize=finalize)
+        return wav, s
