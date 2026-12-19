@@ -192,3 +192,99 @@ def test_cli_flow_speed_only(flow_ir, tmp_path):
     assert r.returncode == 0, r.stderr[-2000:]
     j = json.loads(out.read_text(encoding='utf-8'))
     assert j['speed']['flow_call_ms']['n'] == 3 and j['buckets'] == [64, 128]
+
+
+# ------------------------------------------------------------------ LIV-010: HiFT static buckets on GPU
+def _gpu():
+    import openvino as ov
+    return next((d for d in ov.Core().available_devices if d.startswith('GPU')), None)
+
+
+def test_upsample_conv_matches_module(hift):
+    from export.hift_step import upsample_conv
+    torch.manual_seed(5)
+    x = torch.randn(1, 32, 23)
+    for m in hift.ups:
+        with torch.no_grad():
+            torch.testing.assert_close(upsample_conv(m, x), m(x), atol=0, rtol=0)
+        x = torch.randn(1, m.out_channels, 23)
+
+
+def test_hift_ir_has_no_interpolate_and_static_irs(hift_ir):
+    import openvino as ov
+    core = ov.Core()
+    meta = json.load(open(f'{hift_ir}/hift_meta.json', encoding='utf-8'))
+    assert meta['static_irs'] == {'64': 'hift_T64.xml', '128': 'hift_T128.xml'}
+    for name in ['hift.xml'] + list(meta['static_irs'].values()):
+        m = core.read_model(f'{hift_ir}/{name}')
+        assert 'Interpolate' not in {o.get_type_name() for o in m.get_ops()}, name
+        if name != 'hift.xml':
+            assert m.inputs[0].get_partial_shape().is_static
+
+
+def test_hift_static_irs_used_and_lazy_reshape(hift, hift_ir):
+    o = OVHiFT(hift_ir, hift, 'CPU', buckets=(64, 128), bucket_step=32)
+    assert o.static_ir == {64: True, 128: True}
+    mel = torch.from_numpy(vp.smooth_mel(150, np.random.default_rng(2))[None])
+    a, _ = hift.inference(mel, finalize=True)
+    b, _ = o.inference(mel, finalize=True)                       # 150 > 128 -> lazy bucket 160 by reshape
+    assert o.stats['lazy_compiles'] == 1 and o.static_ir[160] is False
+    assert vp.snr_db(b.numpy(), a.numpy()) > 50
+
+
+@pytest.mark.parametrize('buckets', [(64, 128), 'dyn'])
+def test_hift_gpu_static_and_dyn(hift, hift_ir, buckets):
+    """The LIV-009 A-machine failure (static-shape GPU build of Interpolate->Convolution) reproduced on Iris Xe;
+    after the rewrite both the static per-bucket IRs and the dynamic graph build and match torch on GPU."""
+    dev = _gpu()
+    if not dev:
+        pytest.skip('no OpenVINO GPU on this machine')
+    o = OVHiFT(hift_ir, hift, dev, buckets=buckets, precision='f32')
+    mel = torch.from_numpy(vp.smooth_mel(90, np.random.default_rng(0))[None])
+    for fin in (True, False):
+        a, _ = hift.inference(mel, finalize=fin)
+        b, _ = o.inference(mel, finalize=fin)
+        assert vp.snr_db(b.numpy(), a.numpy()) > 40
+
+
+def test_npu_compile_watchdog(tmp_path, monkeypatch):
+    """LIV-010: flow on NPU gives up after --npu_compile_timeout (json written, rc 3) instead of hanging 25 min;
+    other devices / components get no watchdog."""
+    import argparse
+    import os
+    import time as _t
+    from bench import component_parity as cp
+    codes = []
+    monkeypatch.setattr(os, '_exit', lambda c: codes.append(c))
+    out = tmp_path / 'npu.json'
+    a = argparse.Namespace(device='NPU', component='flow', npu_compile_timeout=0.2, out=str(out))
+    wd = cp._npu_compile_watchdog(a, {'args': 'x'})
+    _t.sleep(0.6)
+    assert codes == [3] and json.loads(out.read_text(encoding='utf-8'))['npu_compile_timeout']['gave_up']
+    wd = cp._npu_compile_watchdog(argparse.Namespace(device='NPU', component='flow', npu_compile_timeout=0.2,
+                                                     out=str(tmp_path / 'b.json')), {})
+    wd.cancel()                                          # compiled in time
+    _t.sleep(0.4)
+    assert codes == [3] and not (tmp_path / 'b.json').exists()
+    for dev, comp, to in (('GPU.0', 'flow', 1), ('NPU', 'talker', 1), ('NPU', 'flow', 0)):
+        assert cp._npu_compile_watchdog(argparse.Namespace(device=dev, component=comp, npu_compile_timeout=to,
+                                                           out='x'), {}) is None
+
+
+def test_cli_hift_dyn_and_default_device(hift_ir, tmp_path, monkeypatch):
+    """hift bench defaults to GPU.0 (no --device); here forced to CPU, --buckets dyn reported, static_ir map."""
+    import argparse
+    from bench import component_parity as cp
+    seen = {}
+    monkeypatch.setattr(cp, '_run_decoder_component',
+                        lambda a, opt, out, rng, core: seen.update(dev=a.device, cb=opt['on_compiled']) or {})
+    for argv, dev in ((['hift', '--ir_dir', hift_ir, '--model_dir', 'M', '--out', str(tmp_path / 'h.json')], 'GPU.0'),
+                      (['frontend', '--model_dir', 'M', '--out', str(tmp_path / 'f.json')], 'CPU')):
+        monkeypatch.setattr(sys, 'argv', ['cp'] + argv)
+        assert cp.main() == 0 and seen['dev'] == dev and seen['cb'] is None
+    res = vp.run_hift(dict(ir_dir=hift_ir, device='CPU', buckets='dyn', skip_acc=True, hift_speed_frames=200,
+                           block_frames=60), tiny_hift(), rng=np.random.default_rng(0))
+    assert res['buckets'] == 'dyn' and res['static_ir'] == {'dyn': False}
+    res = vp.run_hift(dict(ir_dir=hift_ir, device='CPU', buckets=[64, 128], skip_acc=True, hift_speed_frames=200,
+                           block_frames=60), tiny_hift(), rng=np.random.default_rng(0))
+    assert res['static_ir']['64'] and res['static_ir']['128']

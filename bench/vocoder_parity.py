@@ -267,6 +267,8 @@ def run_flow(opt, ref_flow=None, rng=None, core=None):
         buckets = [int(b) for b in buckets]
     ov_flow = OVFlow(opt['ir_dir'], opt['device'], pre_device=opt.get('pre_device') or 'CPU', buckets=buckets,
                      config=opt.get('config'), core=core, precision=opt.get('precision'))
+    if opt.get('on_compiled'):
+        opt['on_compiled']()
     res = dict(component='flow', compile_sec=dict(ov_flow.compile_sec, wall=round(time.perf_counter() - t0, 2)),
                meta={k: ov_flow.meta.get(k) for k in ('dim', 'depth', 'heads', 'static_chunk_size', 'buckets',
                                                        'weights', 'inference_cfg_rate', 'token_mel_ratio')},
@@ -345,9 +347,12 @@ def run_hift(opt, hift, ref_hift=None, rng=None, core=None):
         buckets = [int(b) for b in buckets]
     ov_h = OVHiFT(opt['ir_dir'], hift, opt['device'], buckets=buckets, config=opt.get('config'), core=core,
                   precision=opt.get('precision'))
+    if opt.get('on_compiled'):
+        opt['on_compiled']()
     res = dict(component='hift', compile_sec=dict({str(k): v for k, v in ov_h.compile_sec.items()},
                                                   wall=round(time.perf_counter() - t0, 2)),
                meta={k: ov_h.meta.get(k) for k in ('n_fft', 'hop_len', 'up', 'buckets', 'weights')},
+               buckets=ov_h.buckets or 'dyn', static_ir={str(k): v for k, v in ov_h.static_ir.items()},
                precision=opt.get('precision'))
     if not opt.get('skip_speed'):
         res['speed'] = hift_speed(ov_h, opt, rng)
@@ -359,7 +364,12 @@ def run_hift(opt, hift, ref_hift=None, rng=None, core=None):
 
 
 # ============================================================================== frontend
-def clips_from(wavs, secs=(2.0, 5.0, 10.0)):
+# 0.4 s = upstream's shortest CAM++ clip (RollingSourceReference.for_write: end - start >= 6400 samples), 2 s =
+# its default prompt_sec, 10 s = the offline / compute_window size (LIV-010).
+FRONTEND_CLIP_SECS = (0.4, 2.0, 5.0, 10.0)
+
+
+def clips_from(wavs, secs=FRONTEND_CLIP_SECS):
     out = []
     for i, w in enumerate(wavs):
         for s in secs:
@@ -379,6 +389,7 @@ def run_frontend(opt, wavs, ref=None, core=None):
     if opt.get('campplus'):
         cam = OVCampPlus(opt['campplus'], core=core)
         res['compile_sec']['campplus'] = cam.sess.compile_sec
+        res['campplus_seg_pool_fixed'] = cam.seg_pool_fixed
     if opt.get('tokenizer'):
         tokz = OVSourcePrompt(opt['tokenizer'], core=core)
         res['compile_sec']['tokenizer'] = tokz.sess.compile_sec
@@ -397,7 +408,8 @@ def run_frontend(opt, wavs, ref=None, core=None):
             for _, w in clips:
                 a, b = cam(w), ref['campplus'](w)
                 cs.append(float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)))
-            acc['campplus'] = dict(cos_min=round(min(cs), 6), cos_mean=round(float(np.mean(cs)), 6), n=len(cs))
+            acc['campplus'] = dict(cos_min=round(min(cs), 6), cos_mean=round(float(np.mean(cs)), 6), n=len(cs),
+                                   per_clip={c[0]: round(v, 6) for c, v in zip(clips, cs)})
         if tokz is not None and ref.get('prompter') is not None:
             agree, lens_eq, feat_diff = [], [], []
             for _, w in clips:
@@ -428,7 +440,7 @@ def run_frontend(opt, wavs, ref=None, core=None):
         for name, fn in (('campplus', cam), ('tokenizer', tokz.tokens if tokz is not None else None)):
             if fn is None:
                 continue
-            for secs in (2.0, 10.0):
+            for secs in (0.4, 2.0, 10.0):
                 w = next((c[1] for c in clips if c[0].endswith(f'_{secs:g}s')), None)
                 if w is None:
                     continue

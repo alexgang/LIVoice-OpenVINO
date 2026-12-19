@@ -137,3 +137,66 @@ def test_bench_frontend(onnx_dir):
     assert acc['campplus']['cos_min'] > 0.9999 and acc['tokenizer']['agree_min'] == 1.0
     assert acc['tokenizer']['prompt_feat_max_abs'] == 0.0
     assert 'campplus_10s_ms' in res['speed'] and 'tokenizer_2s_ms_ref' in res['speed'] and 'vad_frame_ms' in res['speed']
+
+
+# ------------------------------------------------------------------ LIV-010: CAM++ segment pooling on short clips
+class TinyCamSeg(torch.nn.Module):
+    """CAM++-shaped: stride-2 TDNN then a CAM layer's segment pooling (avg_pool1d(100, 100, ceil_mode=True),
+    expanded back and cropped), so < 2 s of fbank gives < 100 pooled frames -- the A-machine failure."""
+
+    def __init__(self, seg_len=100):
+        super().__init__()
+        torch.manual_seed(3)
+        self.seg_len = seg_len
+        self.tdnn = torch.nn.Conv1d(80, 16, 3, stride=2, padding=1)
+        self.out = torch.nn.Linear(16, 192)
+
+    def forward(self, feat):                                   # [1, T, 80] -> [1, 192]
+        x = torch.relu(self.tdnn(feat.transpose(1, 2) * 0.1))
+        seg = torch.nn.functional.avg_pool1d(x, self.seg_len, self.seg_len, ceil_mode=True)
+        shape = seg.shape
+        seg = seg.unsqueeze(-1).expand(*shape, self.seg_len).reshape(*shape[:-1], -1)[..., :x.shape[-1]]
+        y = x * torch.sigmoid(seg - x.mean(-1, keepdim=True))
+        return self.out(y.mean(-1))
+
+
+@pytest.fixture(scope='module')
+def camseg_onnx(tmp_path_factory):
+    d = tmp_path_factory.mktemp('camseg')
+    _export(TinyCamSeg().eval(), (torch.randn(1, 500, 80),), d / 'campplus.onnx', ['feat'], ['emb'],
+            {'feat': {1: 'T'}})
+    return d / 'campplus.onnx'
+
+
+def _cam_want(m, w):
+    import torchaudio.compliance.kaldi as kaldi
+    f = kaldi.fbank(torch.from_numpy(w).unsqueeze(0), num_mel_bins=80, dither=0, sample_frequency=16000)
+    with torch.no_grad():
+        return m((f - f.mean(dim=0, keepdim=True)).unsqueeze(0)).numpy().reshape(-1)
+
+
+def test_campplus_short_clip_seg_pool(camseg_onnx):
+    """Raw OV fails on 2 s like A (kernel 100 > 99 frames); the rewritten graph matches the torch (= onnxruntime)
+    ceil-mode semantics on upstream's real clip range 0.4 s .. 2 s and on longer clips (partial last segment)."""
+    ref = TinyCamSeg().eval()
+    raw = OVCampPlus(str(camseg_onnx), seg_pool_fix=False)
+    assert raw.seg_pool_fixed == 0
+    with pytest.raises(RuntimeError, match='[Kk]ernel'):
+        raw(_wav(2.0))
+    np.testing.assert_allclose(raw(_wav(10.0)), _cam_want(ref, _wav(10.0)), atol=1e-4, rtol=1e-4)
+    cam = OVCampPlus(str(camseg_onnx))
+    assert cam.seg_pool_fixed == 1
+    for sec in (0.12, 0.4, 1.0, 2.0, 2.5, 4.3, 10.0):
+        w = _wav(sec, 7)
+        a, b = cam(w), _cam_want(ref, w)
+        np.testing.assert_allclose(a, b, atol=1e-4, rtol=1e-4, err_msg=f'{sec}s')
+        assert float(a @ b / np.linalg.norm(a) / np.linalg.norm(b)) > 0.99999
+
+
+def test_bench_frontend_short_clips(camseg_onnx):
+    res = vp.run_frontend(dict(campplus=str(camseg_onnx), reps=2), [_wav(10.5)],
+                          dict(campplus=lambda w: _cam_want(TinyCamSeg().eval(), w)))
+    assert res['clips'] == ['w0_0.4s', 'w0_2s', 'w0_5s', 'w0_10s'] and res['campplus_seg_pool_fixed'] == 1
+    assert res['accuracy']['campplus']['cos_min'] > 0.99999 and set(res['accuracy']['campplus']['per_clip']) == \
+        set(res['clips'])
+    assert {'campplus_0.4s_ms', 'campplus_2s_ms', 'campplus_10s_ms', 'campplus_2s_ms_ref'} <= set(res['speed'])

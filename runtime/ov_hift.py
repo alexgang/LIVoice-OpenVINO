@@ -15,7 +15,10 @@ decode(x [1,80,T], s [1,1,T*480], finalize):
     OV:   body(x end-padded to the bucket, s_stft end-padded) -> conv_post activations;
     host: keep the valid frames, magnitude = exp(.[:n_fft/2+1]), phase = sin(.[n_fft/2+1:]), _istft (torch),
           streaming trims up*hop samples, clamp(+-audio_limit).
-Buckets: static T buckets compiled by reshape (lazy above the largest, rounded to bucket_step), or 'dyn'.
+Buckets: static T buckets, or 'dyn' (dynamic T, no reshape at all).  A bucket that has its own static IR from the
+export (meta static_irs, hift_T<b>.xml, LIV-010) is compiled as is; any other bucket (lazy above the largest,
+rounded to bucket_step, or IRs exported before LIV-010) reshapes hift.xml.  IRs exported before LIV-010 still
+contain the Interpolate that the GPU plugin cannot build statically -> re-export, or use --buckets dyn.
 """
 import json
 import logging
@@ -66,7 +69,7 @@ class OVHiFT:
         self.dyn = buckets == 'dyn'
         self.buckets = [] if self.dyn else sorted(int(b) for b in (buckets or self.meta.get('buckets') or [256]))
         self.bucket_step = int(bucket_step)
-        self.compiled, self.requests, self.compile_sec = {}, {}, {}
+        self.compiled, self.requests, self.compile_sec, self.static_ir = {}, {}, {}, {}
         self.stats = dict(calls=0, sec=0.0, host_sec=0.0, by_bucket={}, lazy_compiles=0)
         if self.dyn:
             self._compile('dyn')
@@ -83,10 +86,18 @@ class OVHiFT:
     def _compile(self, key):
         import openvino as ov
         t0 = time.perf_counter()
-        if key != 'dyn':
-            self.model.reshape({'x': ov.PartialShape([1, self.meta['n_mel'], key]),
-                                's_stft': ov.PartialShape([1, self.n_fft + 2, key * self.up + 1])})
-        cm = self.core.compile_model(self.model, self.device, self.cfg)
+        model = self.model
+        static_ir = (self.meta.get('static_irs') or {}).get(str(key)) if key != 'dyn' else None
+        if static_ir:
+            model = self.core.read_model(os.path.join(self.ir_dir, static_ir))
+            got = [list(p.get_partial_shape().to_shape()) for p in model.inputs]
+            if got[0] != [1, self.meta['n_mel'], key]:
+                raise RuntimeError(f'{static_ir}: input shape {got[0]} != bucket {key}')
+        elif key != 'dyn':
+            model.reshape({'x': ov.PartialShape([1, self.meta['n_mel'], key]),
+                           's_stft': ov.PartialShape([1, self.n_fft + 2, key * self.up + 1])})
+        cm = self.core.compile_model(model, self.device, self.cfg)
+        self.static_ir[key] = bool(static_ir)
         self.compiled[key] = cm
         self.requests[key] = cm.create_infer_request()
         self.compile_sec[key] = round(time.perf_counter() - t0, 2)

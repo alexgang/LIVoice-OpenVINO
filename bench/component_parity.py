@@ -42,6 +42,14 @@ SI decode methods / SlidingSpeechDecoder / BoundedCausalHiFT):
         --item_ids en2zh_01 ... --save_wav results/liv009_wav [--golden_wav_dir results/liv002_golden/upstream]
       real speech tokens (upstream torch Talker output recorded by LIV-002) -> OV vs torch Flow+HiFT, offline
       (SI.decode_speech, = golden wav path) and live (SlidingSpeechDecoder, 48 tokens/feed); SNR/LSD; wavs.
+
+LIV-010:
+  --device default: encoder / talker NPU, flow / hift / vocode GPU.0, frontend CPU.  The Flow is not placed on NPU
+  by default (LIV-009: a 25 min NPU compile never finished); an explicit --device NPU for flow / hift / vocode
+  runs under --npu_compile_timeout (default 600 s; 0 = none): if compiling has not finished by then the json is
+  written with npu_compile_timeout = {sec, gave_up: true} and the process exits with rc 3 (no hang).
+  hift: --buckets dyn = one dynamic-shape graph (no reshape); otherwise the per-bucket static IRs of the export.
+  frontend clips: 0.4 s (upstream's shortest CAM++ clip), 2 s, 5 s, 10 s.
 """
 import argparse
 import json
@@ -437,9 +445,12 @@ def _run_decoder_component(a, opt, out, rng, core):
         t0 = time.perf_counter()
         ov_pair = (OVFlow(a.flow_ir, a.device, pre_device=a.pre_device, buckets=a.buckets, config=opt['config'],
                           core=core, precision=a.precision),
-                   OVHiFT(a.hift_ir, hift, a.device, buckets=a.buckets if a.buckets == 'dyn' else None,
+                   OVHiFT(a.hift_ir, hift, a.device,
+                          buckets=a.hift_buckets or (a.buckets if a.buckets == 'dyn' else None),
                           config=opt['config'], core=core, precision=a.precision))
         out['compile_sec'] = round(time.perf_counter() - t0, 2)
+        if opt.get('on_compiled'):
+            opt['on_compiled']()
         fe = dict(campplus=OVCampPlus(os.path.join(d, 'campplus.onnx'), core=core),
                   prompter=OVSourcePrompt(os.path.join(d, 'speech_tokenizer_v3.onnx'), core=core))
         res = vp.run_vocode(opt, flow, hift, rows, fe, ov_pair)
@@ -448,6 +459,30 @@ def _run_decoder_component(a, opt, out, rng, core):
 
 
 # ============================================================================== CLI
+def _npu_compile_watchdog(a, out):
+    """flow / hift / vocode on NPU: write the json and exit rc 3 if compiling exceeds --npu_compile_timeout."""
+    import threading
+    if not (a.device.upper().startswith('NPU') and a.component in ('flow', 'hift', 'vocode')
+            and a.npu_compile_timeout and a.npu_compile_timeout > 0):
+        return None
+    t0 = time.perf_counter()
+
+    def give_up():
+        out['npu_compile_timeout'] = dict(sec=a.npu_compile_timeout, gave_up=True,
+                                          waited_sec=round(time.perf_counter() - t0, 1))
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, 'w', encoding='utf-8') as f:
+            json.dump(out, f, indent=1, default=str)
+        print(f'[{a.component}] NPU compile did not finish within {a.npu_compile_timeout:g} s -> gave up; '
+              f'wrote {a.out}', flush=True)
+        os._exit(3)
+
+    t = threading.Timer(a.npu_compile_timeout, give_up)
+    t.daemon = True
+    t.start()
+    return t
+
+
 def _wavs_from_items(path, ids):
     rows = [json.loads(line) for line in open(path, encoding='utf-8') if line.strip()]
     if ids:
@@ -459,7 +494,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('component', choices=['encoder', 'talker', 'flow', 'hift', 'frontend', 'vocode'])
     ap.add_argument('--ir_dir', default=None)
-    ap.add_argument('--device', default='NPU')
+    ap.add_argument('--device', default=None, help='default: encoder/talker NPU, flow/hift/vocode GPU.0, '
+                                                    'frontend CPU')
+    ap.add_argument('--npu_compile_timeout', type=float, default=600.0,
+                    help='flow/hift/vocode on NPU: give up (rc 3, json written) if compiling takes longer; 0 = none')
     ap.add_argument('--out', required=True)
     ap.add_argument('--model_dir', default=None, help='needed for accuracy (upstream torch reference)')
     ap.add_argument('--skip_acc', action='store_true')
@@ -501,14 +539,20 @@ def main():
     ap.add_argument('--reps', type=int, default=10)
     ap.add_argument('--flow_ir', default=None)
     ap.add_argument('--hift_ir', default=None)
+    ap.add_argument('--hift_buckets', nargs='+', default=None, help='vocode: HiFT buckets / "dyn" (default: '
+                                                                    'IR meta, or dyn when --buckets dyn)')
     ap.add_argument('--tokens_jsonl', default=None)
     ap.add_argument('--golden_wav_dir', default=None)
     ap.add_argument('--no_live', action='store_true')
     a = ap.parse_args()
+    if a.device is None:
+        a.device = dict(encoder='NPU', talker='NPU', frontend='CPU').get(a.component, 'GPU.0')
     if a.buckets and a.buckets != ['dyn']:
         a.buckets = [int(b) for b in a.buckets]
     elif a.buckets == ['dyn']:
         a.buckets = 'dyn'
+    if a.hift_buckets:
+        a.hift_buckets = 'dyn' if a.hift_buckets == ['dyn'] else [int(b) for b in a.hift_buckets]
     import openvino as ov
     core = ov.Core()
     cfg, info = compile_config(core, a.device, turbo=not a.no_turbo, cache_dir=a.cache_dir)
@@ -527,7 +571,11 @@ def main():
     elif a.device == 'CPU' and a.component in ('flow', 'hift', 'vocode'):
         opt['config'] = dict(cfg, INFERENCE_PRECISION_HINT='f32')
     if a.component in ('flow', 'hift', 'frontend', 'vocode'):
+        wd = _npu_compile_watchdog(a, out)
+        opt['on_compiled'] = wd.cancel if wd else None
         res = _run_decoder_component(a, opt, out, rng, core)
+        if wd:
+            wd.cancel()
     elif a.component == 'encoder':
         ref, mel = None, None
         if need_ref:
