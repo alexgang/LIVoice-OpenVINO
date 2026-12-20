@@ -220,11 +220,8 @@ def test_hift_async_error_propagates(tk_ir, cosy_irs):
     ah.close()
 
 
-def test_concurrency_cli_chain_async(tk_ir, cosy_irs, tmp_path):
+def test_concurrency_cli_hift_async_needs_chain(tk_ir, tmp_path):
     from test_thinker_tiny import ROOT_M
-    from tiny_cosy import tiny_hift
-    flow_ir, hift_ir, _ = cosy_irs
-    # --model_dir is needed for the torch HiFT host parts; the tiny test has none -> exercise the CLI wiring only
     out = tmp_path / 'c.json'
     r = subprocess.run([sys.executable, '-m', 'bench.concurrency', '--talker_ir', tk_ir, '--hift_async',
                         '--out', str(out)], cwd=ROOT_M, capture_output=True, text=True)
@@ -258,8 +255,7 @@ def test_hift_snake_variants_match_torch(snake, tmp_path):
     meta = export_hift(h, str(d), 'fp16', buckets=(64,), log=lambda *_: None, snake=snake)
     n_snake = sum(type(m).__name__ == 'Snake' for m in h.modules())
     assert meta['snake'] == snake and n_snake > 0
-    assert not hasattr(next(m for m in h.modules() if type(m).__name__ == 'Snake'), '__dict__') or \
-        'forward' not in next(m for m in h.modules() if type(m).__name__ == 'Snake').__dict__   # patch removed
+    assert all('forward' not in m.__dict__ for m in h.modules() if type(m).__name__ == 'Snake')   # patch removed
     xml = (d / 'hift_T64.xml').read_text(encoding='utf-8')
     n_sin, n_cos = xml.count('type="Sin"'), xml.count('type="Cos"')
     if snake == 'f32':                                    # every Snake used in forward (unused ones are not traced)
