@@ -27,6 +27,21 @@ NPU (plan risk: Qwen3-TTS-style NaN / no-EOS on NPU):
   * at run time every piece's hidden is checked; non-finite -> on_nan='fallback': recompile on the fallback device
     once (shared by all graphs on that compiled dict), migrate the state, re-run the piece (the bad piece's KV
     slots are overwritten by the re-run before they are attended); on_nan='raise': FloatingPointError.
+
+Ring-wrap prefill (LIV-013), `wrap_prefill`:
+  'steps'  (default, = upstream TalkerDecodeGraph.prefill) a prefill that does not fit before max_len runs `room`
+           tokens as one prefill and every further token as a single step (17 x step ~ 280-450 ms on A once the
+           ring is full).
+  'split2' at most 2 logical pieces split at the ring boundary: the `room` tokens (still fresh slots, exact), then
+           ALL remaining tokens as ONE windowed prefill.  The graph scatters a piece's K/V before attending, so a
+           query would see the later tokens of the same piece in the slots they overwrite; the host mask therefore
+           hides, for query j, every slot written by a later token of the windowed piece.  Semantics: query j sees
+           SOS + positions [p_last - (M-2), p_j] (the ring window anchored at the piece END; upstream's single steps
+           anchor it at p_j, i.e. query j sees up to n-1-j older positions more -- n = piece length, 17 of 1023
+           slots).  Exactly reproducible without a ring: an unsplit prefill on a cache that never wraps with
+           visible_start = p_last - (M-2) (tests/test_liv013.py).  The KV left behind is identical to 'steps'.
+           Needs pin_sos and piece length <= M-1 (otherwise falls back to 'steps').
+  The default comes from compiled['wrap_prefill'] when set (so DualGraph standby graphs inherit it).
 """
 import json
 import logging
@@ -38,6 +53,7 @@ import torch
 
 log = logging.getLogger('livoice_ov.talker')
 NEG = np.float32(-np.inf)
+WRAP_MODES = ('steps', 'split2')
 
 
 def load_meta(ir_dir):
@@ -124,7 +140,7 @@ def talker_mask_slots(cpos, M, ring, pin_sos, visible_start=0):
 
 class OVTalkerDecodeGraph:
     def __init__(self, talker=None, max_len=None, *, ring=False, pin_sos=False, ir_dir=None, device='GPU.0',
-                 compiled=None, core=None, config=None, pad_min=4, on_nan='fallback'):
+                 compiled=None, core=None, config=None, pad_min=4, on_nan='fallback', wrap_prefill=None):
         if compiled is None:
             if isinstance(talker, (str, os.PathLike)):
                 ir_dir = str(talker)
@@ -145,13 +161,17 @@ class OVTalkerDecodeGraph:
             raise ValueError('pinned SOS requires a ring with at least two positions')
         self.pad_min = int(pad_min)
         self.on_nan = on_nan
+        self.wrap_prefill = wrap_prefill or compiled.get('wrap_prefill') or 'steps'
+        if self.wrap_prefill not in WRAP_MODES:
+            raise ValueError(f'wrap_prefill must be one of {WRAP_MODES}')
         self.D = int(self.meta['hidden_size'])
         self.inv_freq = np.asarray(self.meta['inv_freq'], dtype=np.float32)
         self.rope_scale = float(self.meta.get('attention_scaling', 1.0))
         self.visible_start = torch.zeros((), dtype=torch.long)
         self.on_advance = None
         self.pos = 0
-        self.stats = dict(steps={}, sec={}, padded=0, handoffs=0, handoff_sec=0.0, nan_events=0, fallbacks=0)
+        self.stats = dict(steps={}, sec={}, padded=0, handoffs=0, handoff_sec=0.0, nan_events=0, fallbacks=0,
+                          wrap_prefills=0, wrap_windowed=0)
         self._emb = None
         self._bind()
         self.reset()
@@ -200,12 +220,24 @@ class OVTalkerDecodeGraph:
             raise RuntimeError(f'talker sequence exceeds the static cache {self.max_len} ({self.pos} + {n})')
 
     def prefill(self, x):
-        """(1, L, D) multi-token input (same ring split as upstream)."""
+        """(1, L, D) multi-token input (ring split per self.wrap_prefill, see module doc)."""
         if self.ring and self.pos + x.size(1) > self.max_len:
+            self.stats['wrap_prefills'] += 1
             room = max(0, self.max_len - self.pos)
             outputs = [self.prefill(x[:, :room])] if room else []
-            for token in x[:, room:].split(1, dim=1):
-                outputs.append(self.step(token).clone())
+            rest = x[:, room:]
+            n = rest.size(1)
+            if self.wrap_prefill == 'split2' and self.pin_sos and 1 < n <= self.max_len - 1:
+                self.stats['wrap_windowed'] += 1
+                h = self._forward(rest, self.pos + np.arange(n, dtype=np.int64), hide_later=True)
+                before = self.pos
+                self.pos += n
+                if self.on_advance is not None:
+                    self.on_advance('prefill', n, before, self.pos)
+                outputs.append(h)
+            else:
+                for token in rest.split(1, dim=1):
+                    outputs.append(self.step(token).clone())
             return torch.cat(outputs, dim=1)
         self._check(x.size(1))
         h = self._forward(x, self.pos + np.arange(x.size(1), dtype=np.int64))
@@ -243,10 +275,15 @@ class OVTalkerDecodeGraph:
         emb = np.concatenate([freqs, freqs], axis=-1)
         return (np.cos(emb) * self.rope_scale)[None], (np.sin(emb) * self.rope_scale)[None]
 
-    def _feeds(self, cpos, L, nv):
+    def _feeds(self, cpos, L, nv, hide=None):
+        """hide [nv, M] bool (optional): slots query j must not see (written by a later token of the same windowed
+        prefill, see module doc)."""
         M = self.max_len
         cp = np.concatenate([cpos, np.full(L - nv, cpos[-1], dtype=np.int64)]) if nv < L else cpos
         vis, write = talker_mask_slots(cp, M, self.ring, self.pin_sos, int(self.visible_start))
+        if hide is not None:
+            vis = vis.copy()
+            vis[:nv] &= ~hide
         ok = np.concatenate([vis, np.zeros((L, 1), dtype=bool)], axis=1)          # trash slot M never visible
         write = write.copy()
         write[nv:] = M
@@ -266,7 +303,7 @@ class OVTalkerDecodeGraph:
         self.stats['handoff_sec'] += time.perf_counter() - t0
         self.active = L
 
-    def _piece(self, xs, cpos, L, nv):
+    def _piece(self, xs, cpos, L, nv, hide=None):
         if self._gen != self.compiled['gen']:
             self._migrate()
         key = L
@@ -275,7 +312,7 @@ class OVTalkerDecodeGraph:
         if nv < L:
             xs = np.concatenate([xs, np.zeros((L - nv, xs.shape[1]), dtype=xs.dtype)], axis=0)
             self.stats['padded'] += 1
-        feeds = self._feeds(cpos, L, nv)
+        feeds = self._feeds(cpos, L, nv, hide)
         feeds['x'] = xs[None]
         self._handoff(key)
         req = self.requests[key]
@@ -290,12 +327,23 @@ class OVTalkerDecodeGraph:
             return [('dyn', min(self.dyn_len, n - i)) for i in range(0, n, self.dyn_len)]
         return plan_pieces(n, self.lens, self.pad_min)
 
-    def _forward(self, x, cpos):
+    def _hide_later(self, cpos):
+        """[n, M] bool: slot written by a token after j in cpos (the windowed wrap prefill, see module doc)."""
+        _, write = talker_mask_slots(cpos, self.max_len, self.ring, self.pin_sos)
+        n = len(cpos)
+        hide = np.zeros((n, self.max_len), dtype=bool)
+        for j in range(n - 1):
+            hide[j, write[j + 1:]] = True
+        return hide
+
+    def _forward(self, x, cpos, hide_later=False):
         dtype = x.dtype
         xs = x.detach().to(torch.float32).cpu().numpy()[0]
+        hide = self._hide_later(cpos) if hide_later else None
         outs, i = [], 0
         for L, nv in self._plan(len(cpos)):
-            h = self._piece(xs[i:i + nv], cpos[i:i + nv], L, nv)
+            hd = hide[i:i + nv] if hide is not None else None
+            h = self._piece(xs[i:i + nv], cpos[i:i + nv], L, nv, hd)
             if not np.isfinite(h).all():
                 self.stats['nan_events'] += 1
                 fb = self.compiled.get('fallback_device')
@@ -304,7 +352,7 @@ class OVTalkerDecodeGraph:
                 log.warning('talker NaN on %s at pos %d -> falling back to %s', self.device, cpos[i], fb)
                 switch_device(self.compiled, fb)
                 self.stats['fallbacks'] += 1
-                h = self._piece(xs[i:i + nv], cpos[i:i + nv], L, nv)
+                h = self._piece(xs[i:i + nv], cpos[i:i + nv], L, nv, hd)
             outs.append(h)
             i += nv
         return torch.from_numpy(np.concatenate(outs, axis=0))[None].to(dtype)
