@@ -59,6 +59,21 @@ LIV-013:
            audio_ready_ms (WRITE start -> its last sample rendered; serial: = write_ms), hift_lag_ms (= added
            end-to-end latency vs the serial WRITE end), _chain.audio_x_realtime / writes_per_sec (throughput).
            budget: speech cost = max(write_ms p95, hift_write_ms p95) (two pipelined stages).
+LIV-015:
+  --flow_buckets / --hift_buckets lazy [candidates]  compile a bucket on its first use (runtime/buckets.py); an
+           explicit list (e.g. --flow_buckets 800 --hift_buckets 256) compiles exactly those.  json `buckets` = the
+           compiled set per component (+ compiles that happened inside a timed phase: buckets_compiled_in_timed).
+           With lazy buckets the chain worker first runs --chain_preroll WRITEs (default auto: enough to fill the
+           Flow context) so the steady-state buckets compile before the warmup / timed phases.
+  timing_valid is judged automatically (bench/memwatch.py): system available memory is sampled every 0.2 s; if
+           its minimum over the timed phases (solo + concurrent) is below 2048 MB, timing_valid = false and
+           timing_valid_reason says why; otherwise it is the --timing_valid value.  min_sys_avail_mb (timed) and
+           min_sys_avail_mb_run (whole process) are in the json.
+  --chunk_ms 1920|2560 (fallback chunk, user 12-20): --write_tokens defaults to chunk_ms / 40 (48 / 64), the flow
+           worker's new tokens and the hift worker's block (chunk_ms / 20 mel frames) follow it; --thinker_L N|auto
+           sets the multi-token forward of a Thinker round (default 10 = legacy L10 round; auto = chunk_ms / 80 + 2,
+           i.e. the real <|chunk|> + audio pads + wait forward: 26 at 1920, 34 at 2560).  The encoder IR must be
+           exported for the same chunk (ir/encoder_c2560: export.export_encoder --chunk_ms 2560); a mismatch stops.
 Phase 1: every worker alone for --seconds (one after the other); phase 2: all workers together for --seconds.
 Reported: solo / concurrent p50 / p95 / max, the slowdown factor (concurrent p95 / solo p95) per worker metric,
 per-worker pacing (period, calls, misses, achieved rate) and `budget`: the per-chunk cost of each stage
@@ -146,9 +161,10 @@ class Worker:
 class ThinkerWorker(Worker):
     name = 'thinker'
 
-    def __init__(self, ir, device, cfg, core, n1, seed=0):
+    def __init__(self, ir, device, cfg, core, n1, seed=0, L=10):
         super().__init__()
         from runtime.ov_thinker import OVLmHead, compile_thinker, make_thinker
+        self.L = int(L)
         t0 = time.perf_counter()
         comp = compile_thinker(ir, device, config=cfg, core=core)
         self.lm = OVLmHead(ir, device, core=core, config=cfg)
@@ -162,7 +178,7 @@ class ThinkerWorker(Worker):
 
     def one(self):
         t0 = time.perf_counter()
-        h = self.th(torch.from_numpy(self.rng.standard_normal((1, 10, self.D)).astype(np.float32) * 0.1))
+        h = self.th(torch.from_numpy(self.rng.standard_normal((1, self.L, self.D)).astype(np.float32) * 0.1))
         self.lm(h[0, -1])
         for _ in range(self.n1):
             a = time.perf_counter()
@@ -254,12 +270,13 @@ class TalkerWorker(Worker):
 class FlowWorker(Worker):
     name = 'flow'
 
-    def __init__(self, ir, device, cfg, core, seed=2, buckets=None, precision=None):
+    def __init__(self, ir, device, cfg, core, seed=2, buckets=None, precision=None, lazy=False, new_tokens=48):
         super().__init__()
+        self.new_tokens = int(new_tokens)
         from model.model_si import SI
         from runtime.ov_flow import OVFlow
         t0 = time.perf_counter()
-        self.f = OVFlow(ir, device, config=cfg, core=core, buckets=buckets, precision=precision)
+        self.f = OVFlow(ir, device, config=cfg, core=core, buckets=buckets, precision=precision, lazy=lazy)
         self.compile_sec = round(time.perf_counter() - t0, 2)
         SI._set_ode_steps(self.f, 5)
         self.SI = SI
@@ -270,7 +287,7 @@ class FlowWorker(Worker):
         self.emb = torch.from_numpy(self.rng.standard_normal((1, m['spk_embed_dim'])).astype(np.float32))
 
     def one(self):
-        n = 250 + 48 + 3
+        n = 250 + self.new_tokens + 3
         tok = torch.from_numpy(self.rng.integers(0, self.vocab, (1, n)).astype(np.int64))
         pt = torch.from_numpy(self.rng.integers(0, self.vocab, (1, 50)).astype(np.int64))
         a = time.perf_counter()
@@ -282,18 +299,19 @@ class FlowWorker(Worker):
 class HiftWorker(Worker):
     name = 'hift'
 
-    def __init__(self, ir, device, cfg, core, hift, seed=3, buckets=None, precision=None):
+    def __init__(self, ir, device, cfg, core, hift, seed=3, buckets=None, precision=None, lazy=False, block=96):
         super().__init__()
+        self.block = int(block)
         from inference.hift_stream import BoundedCausalHiFT
         from runtime.ov_hift import OVHiFT
         t0 = time.perf_counter()
-        self.h = OVHiFT(ir, hift, device, config=cfg, core=core, buckets=buckets, precision=precision)
+        self.h = OVHiFT(ir, hift, device, config=cfg, core=core, buckets=buckets, precision=precision, lazy=lazy)
         self.compile_sec = round(time.perf_counter() - t0, 2)
         self.b = BoundedCausalHiFT(self.h, context_sec=10., rolling=True)
         self.rng = np.random.default_rng(seed)
 
     def one(self):
-        mel = torch.from_numpy((self.rng.standard_normal((1, 80, 96)) * 1.5 - 5).astype(np.float32))
+        mel = torch.from_numpy((self.rng.standard_normal((1, 80, self.block)) * 1.5 - 5).astype(np.float32))
         a = time.perf_counter()
         self.b.feed(mel)
         self.add('feed_ms', time.perf_counter() - a)
@@ -307,6 +325,7 @@ class EncoderWorker(Worker):
         from runtime.ov_encoder import OVVoxtralEncoder, compile_encoder
         t0 = time.perf_counter()
         self.enc = OVVoxtralEncoder(compiled=compile_encoder(ir, device, cfg, core))
+        self.chunk_ms = int(getattr(self.enc, 'chunk_ms', 0) or self.enc.meta.get('chunk_ms', 0))
         self.compile_sec = round(time.perf_counter() - t0, 2)
         self.rng = np.random.default_rng(seed)
 
@@ -519,10 +538,13 @@ def main():
     ap.add_argument('--talker_prefill_every', type=int, default=40, help='steps between 17-token cond prefills')
     ap.add_argument('--flow_ir', default=None)
     ap.add_argument('--flow_device', default='GPU.0')
-    ap.add_argument('--flow_buckets', nargs='+', default=None, help='static buckets or "dyn" (default: IR meta)')
+    ap.add_argument('--flow_buckets', nargs='+', default=None,
+                    help='static buckets (eager), "dyn", or "lazy" [candidates] = compile on first use (LIV-015); '
+                         'default: all IR-meta buckets, eager')
     ap.add_argument('--hift_ir', default=None)
     ap.add_argument('--hift_device', default=DEFAULT_PLACEMENT['hift'], help='default CPU (LIV-011)')
-    ap.add_argument('--hift_buckets', nargs='+', default=None, help='static buckets or "dyn" (default: IR meta)')
+    ap.add_argument('--hift_buckets', nargs='+', default=None,
+                    help='static buckets (eager), "dyn", or "lazy" [candidates] (LIV-015); default: all IR meta, eager')
     ap.add_argument('--encoder_ir', default=None)
     ap.add_argument('--encoder_device', default='CPU')
     ap.add_argument('--model_dir', default=None, help='needed with --hift_ir (torch HiFT host parts)')
@@ -540,7 +562,8 @@ def main():
     ap.add_argument('--out', required=True)
     # LIV-011
     ap.add_argument('--chain', action='store_true', help='Talker -> Flow -> HiFT in upstream order (one worker)')
-    ap.add_argument('--write_tokens', type=int, default=48, help='--chain: speech tokens per WRITE')
+    ap.add_argument('--write_tokens', type=int, default=None,
+                    help='--chain: speech tokens per WRITE (default chunk_ms / 40: 48 at 1920, 64 at 2560)')
     ap.add_argument('--talker_cond_len', type=int, default=17, help='cond prefill length')
     ap.add_argument('--talker_reset_at_wrap', action='store_true',
                     help='= --talker_wrap reset (reset the Talker graph before a prefill that would wrap the ring)')
@@ -561,7 +584,18 @@ def main():
         ap.add_argument(f'--{w}_config', nargs='*', default=None, help='extra compile config KEY=VALUE')
     ap.add_argument('--flow_precision', default=None, choices=['f16', 'f32'])
     ap.add_argument('--hift_precision', default=None, choices=['f16', 'f32'])
+    # LIV-015
+    ap.add_argument('--chain_preroll', default='auto',
+                    help='--chain: WRITEs run before the warmup (compiles lazy buckets); auto = enough to fill the Flow '
+                         'context when a bucket set is lazy, else 0')
+    ap.add_argument('--thinker_L', default='10', help='multi-token forward per Thinker round: N or auto (chunk_ms/80+2)')
+    ap.add_argument('--allow_chunk_mismatch', action='store_true',
+                    help='run although the encoder IR chunk differs from --chunk_ms (pacing tests only)')
+    ap.add_argument('--mem_period', type=float, default=0.2, help='system available-memory sampling period (s)')
     a = ap.parse_args()
+    if a.write_tokens is None:
+        a.write_tokens = int(round(a.chunk_ms / 40.0))
+    a.thinker_L = int(round(a.chunk_ms / 80.0)) + 2 if str(a.thinker_L).lower() == 'auto' else int(a.thinker_L)
     if a.talker_wrap is None:
         a.talker_wrap = 'reset' if a.talker_reset_at_wrap else ('steps' if a.no_reset_at_wrap else 'split2')
     if a.hift_async and not a.chain:
@@ -571,6 +605,8 @@ def main():
         a.flow_priority = a.flow_priority or 'LOW'
         a.hift_priority = a.hift_priority or 'LOW'
     import openvino as ov
+    from bench.memwatch import MemWatch, apply as judge_timing
+    watch = MemWatch(period=a.mem_period).start('run')
     core = ov.Core()
     res = dict(ov=ov.__version__, devices=device_names(core), args=vars(a), timing_valid=a.timing_valid,
                mode=('chain_' if a.chain else '') + ('paced' if a.paced else (
@@ -596,10 +632,13 @@ def main():
         c.update(parse_kv(getattr(a, f'{who}_config', None)) if who else {})
         res['compile_configs'][who or d] = {k: str(v) for k, v in c.items()}
         return c
-    bk = lambda b: None if not b else ('dyn' if b == ['dyn'] else [int(x) for x in b])   # noqa: E731
+    from runtime.buckets import parse_buckets
+    fb, flazy = parse_buckets(a.flow_buckets)
+    hb, hlazy = parse_buckets(a.hift_buckets)
     workers = []
     if a.thinker_ir:
-        workers.append(ThinkerWorker(a.thinker_ir, a.thinker_device, cfg(a.thinker_device, 'thinker'), core, a.n1))
+        workers.append(ThinkerWorker(a.thinker_ir, a.thinker_device, cfg(a.thinker_device, 'thinker'), core, a.n1,
+                                     L=a.thinker_L))
         workers[-1].device = a.thinker_device
     hift = None
     if a.hift_ir:
@@ -616,9 +655,9 @@ def main():
         tk = TalkerWorker(a.talker_ir, a.talker_device, cfg(a.talker_device, 'talker'), core, lens,
                           cond_len=a.talker_cond_len, wrap=a.talker_wrap)
         t0 = time.perf_counter()
-        fl = OVFlow(a.flow_ir, a.flow_device, config=cfg(a.flow_device, 'flow'), core=core, buckets=bk(a.flow_buckets))
+        fl = OVFlow(a.flow_ir, a.flow_device, config=cfg(a.flow_device, 'flow'), core=core, buckets=fb, lazy=flazy)
         oh = OVHiFT(a.hift_ir, hift, a.hift_device, config=cfg(a.hift_device, 'hift'), core=core,
-                    buckets=bk(a.hift_buckets))
+                    buckets=hb, lazy=hlazy)
         res['chain_decoder_compile_sec'] = round(time.perf_counter() - t0, 2)
         workers.append(SpeechChainWorker(tk, fl, oh, write_tokens=a.write_tokens, hift_async=a.hift_async,
                                          max_pending=a.hift_max_pending))
@@ -635,15 +674,19 @@ def main():
             res['talker_max_len'] = workers[-1].max_len
         if a.flow_ir:
             workers.append(FlowWorker(a.flow_ir, a.flow_device, cfg(a.flow_device, 'flow'), core,
-                                      buckets=bk(a.flow_buckets)))
+                                      buckets=fb, lazy=flazy, new_tokens=a.write_tokens))
             workers[-1].device = a.flow_device
         if a.hift_ir:
             workers.append(HiftWorker(a.hift_ir, a.hift_device, cfg(a.hift_device, 'hift'), core, hift,
-                                      buckets=bk(a.hift_buckets)))
+                                      buckets=hb, lazy=hlazy, block=int(round(a.chunk_ms / 20.0))))
             workers[-1].device = a.hift_device
     if a.encoder_ir:
         workers.append(EncoderWorker(a.encoder_ir, a.encoder_device, cfg(a.encoder_device, 'encoder'), core))
         workers[-1].device = a.encoder_device
+        if workers[-1].chunk_ms and workers[-1].chunk_ms != int(round(a.chunk_ms)) and not a.allow_chunk_mismatch:
+            raise SystemExit(f'--encoder_ir was exported for chunk_ms={workers[-1].chunk_ms}, --chunk_ms {a.chunk_ms} '
+                             f'(export.export_encoder --chunk_ms {int(a.chunk_ms)})')
+        res['encoder_chunk_ms'] = workers[-1].chunk_ms
     if len(workers) < 2 and not a.chain:
         raise SystemExit('need at least two workers')
     tokens_per_chunk = a.tokens_per_chunk or int(round(a.chunk_ms / 40.0))
@@ -661,11 +704,43 @@ def main():
     res['devices_used'] = {w.name: w.device for w in workers}
     res['pacing'] = {w.name: dict(period_ms=round(w.period * 1000, 2), offset_ms=round(w.offset * 1000, 1),
                                   yield_ms=round(w.yield_s * 1000, 2)) for w in workers}
+    res['thinker_L'] = a.thinker_L if a.thinker_ir else None
+    res['write_tokens'] = a.write_tokens
+    decoders = {}
+    for w in workers:
+        if w.name == 'speech':
+            decoders = dict(flow=w.flow.estimator, hift=w.hift)
+        elif w.name == 'flow':
+            decoders['flow'] = w.f.estimator
+        elif w.name == 'hift':
+            decoders['hift'] = w.h
+    snap = lambda: {k: sorted(map(str, d.compiled)) for k, d in decoders.items()}     # noqa: E731
+    pre = 0
+    sp = next((w for w in workers if w.name == 'speech'), None)
+    if sp is not None:
+        if str(a.chain_preroll).lower() == 'auto':
+            pre = (int(np.ceil(sp.dec.capacity / max(1, a.write_tokens))) + 2) if (flazy or hlazy) else 0
+        else:
+            pre = int(a.chain_preroll)
+        t0 = time.perf_counter()
+        for _ in range(pre):
+            sp.one()
+        sp.drain()
+        sp.take()
+        res['chain_preroll'] = dict(writes=pre, sec=round(time.perf_counter() - t0, 2))
     run_phase(workers, a.warmup)                        # warm every graph / bucket once, discarded
+    before = snap()
+    res['buckets_after_warmup'] = before
+    watch.begin('timed')
     solo = {}
     for w in workers:
         solo.update(run_phase([w], a.seconds))
     conc = run_phase(workers, a.seconds)
+    watch.end('timed')
+    after = snap()
+    res['buckets'] = {k: d.bucket_report() for k, d in decoders.items()}
+    res['buckets_compiled_in_timed'] = {k: sorted(set(after[k]) - set(before[k])) for k in after
+                                        if set(after[k]) - set(before[k])}
     slow = {}
     for w in workers:
         for k, s in solo[w.name].items():
@@ -679,7 +754,12 @@ def main():
     budget = dict(solo=chunk_budget(solo, workers, a.chunk_ms, tokens_per_chunk),
                   concurrent=chunk_budget(conc, workers, a.chunk_ms, tokens_per_chunk))
     res.update(solo=solo, concurrent=conc, slowdown=slow, budget=budget)
-    print(json.dumps(dict(slowdown=slow, budget=budget), indent=1))
+    watch.stop()
+    judge_timing(res, watch, a.timing_valid)
+    if res['buckets_compiled_in_timed']:
+        res['timing_notes'] = [f'bucket compiled inside a timed phase: {res["buckets_compiled_in_timed"]}']
+    print(json.dumps(dict(slowdown=slow, budget=budget, timing_valid=res['timing_valid'],
+                          timing_valid_reason=res['timing_valid_reason'], buckets=res['buckets']), indent=1))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8') as f:
         json.dump(res, f, indent=1, default=str)

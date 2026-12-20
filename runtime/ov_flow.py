@@ -22,6 +22,9 @@ No torch flow weights are needed at run time (embedding / pre-lookahead / x-vect
 Static buckets: the estimator graph has a dynamic T; `buckets=(...)` compiles one static reshape per bucket
 (lazily for lengths above the largest: rounded up to a multiple of `bucket_step`, logged), end-padding inside a
 bucket is exact (see export/flow_step.py).  `buckets='dyn'` compiles the dynamic graph once instead.
+LIV-015: `lazy=True` (or buckets='lazy' / ['lazy', 600, 800], runtime/buckets.py) compiles a candidate bucket only on
+its first use (all 6 Flow fp16 buckets cost 5.1 GB on A vs 0.9 GB for T800 alone); `bucket_report()` lists what was
+actually compiled.
 """
 import json
 import logging
@@ -71,9 +74,13 @@ def chunk_bias(T, Tb, chunk, streaming, valid=None):
 
 class OVFlowEstimator(nn.Module):
     def __init__(self, ir_dir, device='GPU.0', buckets=None, config=None, core=None, bucket_step=200,
-                 precision=None):
+                 precision=None, lazy=False):
         super().__init__()
         import openvino as ov
+        from runtime.buckets import parse_buckets
+        if isinstance(buckets, str) or (buckets is not None and any(str(b).lower() == 'lazy' for b in buckets)):
+            buckets, lz = parse_buckets(buckets)
+            lazy = lazy or lz
         self.core = core or ov.Core()
         self.ir_dir = ir_dir
         self.meta = load_meta(ir_dir)
@@ -84,16 +91,17 @@ class OVFlowEstimator(nn.Module):
         self.model = self.core.read_model(os.path.join(ir_dir, 'flow_dit.xml'))
         self.dyn = buckets == 'dyn'
         self.buckets = [] if self.dyn else sorted(int(b) for b in (buckets or self.meta.get('buckets') or [200]))
+        self.lazy = bool(lazy) and not self.dyn
         self.bucket_step = int(bucket_step)
         self.chunk = int(self.meta['static_chunk_size'])
         inv = np.asarray(self.meta['inv_freq'], dtype=np.float32) / float(self.meta.get('interpolation_factor', 1.0))
         self.inv_freq = inv
         self.compiled, self.requests, self.compile_sec = {}, {}, {}
         self._rope_cache, self._bias_cache = {}, {}
-        self.stats = dict(calls=0, sec=0.0, by_bucket={}, lazy_compiles=0)
+        self.stats = dict(calls=0, sec=0.0, by_bucket={}, lazy_compiles=0, on_demand_compiles=0)
         if self.dyn:
             self._compile('dyn')
-        else:
+        elif not self.lazy:
             for b in self.buckets:
                 self._compile(b)
 
@@ -119,6 +127,9 @@ class OVFlowEstimator(nn.Module):
             return 'dyn'
         for b in self.buckets:
             if T <= b:
+                if b not in self.compiled:                       # lazy: first use of this candidate
+                    self._compile(b)
+                    self.stats['on_demand_compiles'] += 1
                 return b
         b = int(math.ceil(T / self.bucket_step) * self.bucket_step)
         log.warning('flow length %d above the largest bucket -> compiling %d', T, b)
@@ -126,6 +137,10 @@ class OVFlowEstimator(nn.Module):
         self._compile(b)
         self.stats['lazy_compiles'] += 1
         return b
+
+    def bucket_report(self):
+        from runtime.buckets import bucket_report
+        return bucket_report(self)
 
     # ---------------------------------------------------------------- host inputs
     def _rope(self, Tb):
@@ -256,7 +271,7 @@ class OVFlowPre:
 
 class OVFlow(nn.Module):
     def __init__(self, ir_dir, device='GPU.0', pre_device='CPU', buckets=None, config=None, pre_config=None,
-                 core=None, precision=None, bucket_step=200):
+                 core=None, precision=None, bucket_step=200, lazy=False):
         super().__init__()
         import openvino as ov
         core = core or ov.Core()
@@ -269,7 +284,7 @@ class OVFlow(nn.Module):
         self._device_anchor = nn.Parameter(torch.zeros(1), requires_grad=False)   # next(flow.parameters())
         t0 = time.perf_counter()
         self.pre = OVFlowPre(ir_dir, pre_device, pre_config, core)
-        est = OVFlowEstimator(ir_dir, device, buckets, config, core, bucket_step, precision)
+        est = OVFlowEstimator(ir_dir, device, buckets, config, core, bucket_step, precision, lazy=lazy)
         noise = torch.from_numpy(np.load(os.path.join(ir_dir, 'rand_noise.npy')))
         self.decoder = OVCausalCFM(est, self.meta, noise)
         self.compile_sec = dict(pre=self.pre.compile_sec, dit=est.compile_sec,

@@ -19,6 +19,8 @@ Buckets: static T buckets, or 'dyn' (dynamic T, no reshape at all).  A bucket th
 export (meta static_irs, hift_T<b>.xml, LIV-010) is compiled as is; any other bucket (lazy above the largest,
 rounded to bucket_step, or IRs exported before LIV-010) reshapes hift.xml.  IRs exported before LIV-010 still
 contain the Interpolate that the GPU plugin cannot build statically -> re-export, or use --buckets dyn.
+LIV-015: `lazy=True` (or buckets='lazy' / ['lazy', 256], runtime/buckets.py) compiles a candidate bucket only on its
+first use (6 HiFT CPU buckets 1.8 GB on A vs 0.23 GB for T256 alone); `bucket_report()` lists what was compiled.
 
 LIV-011 (A, Panther Lake GPU, OV 2026.5.1): the LIV-010 IR still fails on GPU -- static buckets give all-zero /
 NaN wav, the dynamic graph raises "could not create a primitive descriptor for the concat primitive" at infer.
@@ -58,8 +60,12 @@ def default_config(device, precision=None):
 
 class OVHiFT:
     def __init__(self, ir_dir, hift, device='CPU', buckets=None, config=None, core=None, precision=None,
-                 bucket_step=128, on_nan='count', dump_feeds=None, dump_tag='hift', dump_max=1):
+                 bucket_step=128, on_nan='count', dump_feeds=None, dump_tag='hift', dump_max=1, lazy=False):
         import openvino as ov
+        from runtime.buckets import parse_buckets
+        if isinstance(buckets, str) or (buckets is not None and any(str(b).lower() == 'lazy' for b in buckets)):
+            buckets, lz = parse_buckets(buckets)
+            lazy = lazy or lz
         self.core = core or ov.Core()
         self.ir_dir = ir_dir
         self.meta = load_meta(ir_dir)
@@ -78,6 +84,7 @@ class OVHiFT:
             raise ValueError('torch hift does not match the exported IR (n_fft / conv_pre_look_right)')
         self.dyn = buckets == 'dyn'
         self.buckets = [] if self.dyn else sorted(int(b) for b in (buckets or self.meta.get('buckets') or [256]))
+        self.lazy = bool(lazy) and not self.dyn
         self.bucket_step = int(bucket_step)
         if on_nan not in ('count', 'raise', 'fallback'):
             raise ValueError(f'on_nan must be count / raise / fallback, got {on_nan!r}')
@@ -85,11 +92,11 @@ class OVHiFT:
         self.dump_feeds, self.dump_tag, self.dump_max = dump_feeds, dump_tag, int(dump_max)
         self.compiled, self.requests, self.compile_sec, self.static_ir = {}, {}, {}, {}
         self.stats = dict(calls=0, sec=0.0, host_sec=0.0, by_bucket={}, lazy_compiles=0, nonfinite_calls=0,
-                          fallbacks=0, dumped=0)
+                          fallbacks=0, dumped=0, on_demand_compiles=0)
         self._cpu = {}
         if self.dyn:
             self._compile('dyn')
-        else:
+        elif not self.lazy:
             for b in self.buckets:
                 self._compile(b)
 
@@ -133,6 +140,9 @@ class OVHiFT:
             return 'dyn'
         for b in self.buckets:
             if T <= b:
+                if b not in self.compiled:                       # lazy: first use of this candidate
+                    self._compile(b)
+                    self.stats['on_demand_compiles'] += 1
                 return b
         b = int(math.ceil(T / self.bucket_step) * self.bucket_step)
         log.warning('hift length %d above the largest bucket -> compiling %d', T, b)
@@ -140,6 +150,10 @@ class OVHiFT:
         self._compile(b)
         self.stats['lazy_compiles'] += 1
         return b
+
+    def bucket_report(self):
+        from runtime.buckets import bucket_report
+        return bucket_report(self)
 
     # ---------------------------------------------------------------- upstream API
     def decode(self, x, s=None, finalize=True):

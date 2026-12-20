@@ -50,6 +50,7 @@ def test_concurrency_paced_cli_with_encoder(tmp_path):
     r = subprocess.run([sys.executable, '-m', 'bench.concurrency', '--thinker_ir', str(th), '--thinker_device', 'CPU',
                         '--talker_ir', str(tk), '--talker_device', 'CPU', '--talker_lens', 'dyn',
                         '--encoder_ir', str(en), '--encoder_device', 'CPU', '--paced', '--chunk_ms', '400',
+                        '--allow_chunk_mismatch',
                         '--talker_period_ms', '20', '--seconds', '1.2', '--warmup', '0.3', '--n1', '2',
                         '--out', str(out)], cwd=ROOT_M, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-3000:]
