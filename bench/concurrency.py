@@ -49,6 +49,16 @@ LIV-011:
            reports prefill_fresh_ms / prefill_wrap_ms and `_prefill` (counts, graph pieces per prefill);
            --talker_reset_at_wrap resets the graph before such a prefill (the live session re-creates its Talker
            state when the next WRITE has no room).  bench/talker_prefill_diag.py sweeps it in isolation.
+LIV-013:
+  --talker_wrap split2|steps|reset  ring-wrap prefill policy of the Talker (talker and speech workers).  Default
+           split2 (runtime/ov_talker.py: room + ONE windowed prefill, <= 2 pieces, no reset, context kept); steps =
+           upstream single steps; reset = LIV-011 --chain default.  _prefill.wrap_mode records it.
+  --hift_async (--chain)  HiFT in its own thread (runtime/async_hift.py, bounded queue --hift_max_pending), same
+           call order -> identical audio; the Talker / Flow go on with the next WRITE.  Extra speech metrics:
+           hift_write_ms (HiFT busy time per WRITE), hift_queue_ms, hift_wait_ms (producer blocked on a full queue),
+           audio_ready_ms (WRITE start -> its last sample rendered; serial: = write_ms), hift_lag_ms (= added
+           end-to-end latency vs the serial WRITE end), _chain.audio_x_realtime / writes_per_sec (throughput).
+           budget: speech cost = max(write_ms p95, hift_write_ms p95) (two pipelined stages).
 Phase 1: every worker alone for --seconds (one after the other); phase 2: all workers together for --seconds.
 Reported: solo / concurrent p50 / p95 / max, the slowdown factor (concurrent p95 / solo p95) per worker metric,
 per-worker pacing (period, calls, misses, achieved rate) and `budget`: the per-chunk cost of each stage
@@ -314,7 +324,10 @@ class SpeechChainWorker(Worker):
     name = 'speech'
 
     def __init__(self, talker, flow, ov_hift, write_tokens=48, prompt_tokens=50, ode_steps=5, context_sec=10.,
-                 anchor_sec=0., seed=5):
+                 anchor_sec=0., seed=5, hift_async=False, max_pending=4, pcm_sink=None):
+        """hift_async (LIV-013): the decoder's HiFT calls go to runtime.async_hift.AsyncHiFT (own thread, same call
+        order / arguments -> identical audio), overlapping the next WRITE's Talker / Flow.  pcm_sink: list that
+        receives every emitted pcm block in order (tests)."""
         super().__init__()
         import functools
         from inference.acoustic_window import SlidingSpeechDecoder, VoiceReference
@@ -351,6 +364,24 @@ class SpeechChainWorker(Worker):
             finally:
                 self.add('hift_ms', time.perf_counter() - t0)
         self.dec.hift.feed = timed_feed
+        self.pcm_sink = pcm_sink
+        self.hift_async = bool(hift_async)
+        self.ah = None
+        self._hift_busy = {}
+        if self.hift_async:
+            from runtime.async_hift import AsyncHiFT
+            self.ah = AsyncHiFT(self.dec.hift, emit=self._emit, max_pending=max_pending, on_done=self._done)
+            self.dec.hift = self.ah
+
+    def _done(self, tag, t_sub, t_start, t_end, n, tail):
+        """AsyncHiFT worker callback (its thread): queue wait, per-WRITE HiFT busy time, audio-ready latency."""
+        self.add('hift_queue_ms', t_start - t_sub)
+        w, t_write = tag
+        self._hift_busy[w] = self._hift_busy.get(w, 0.0) + (t_end - t_start)
+        if tail:
+            self.add('hift_write_ms', self._hift_busy.pop(w))
+            self.add('audio_ready_ms', t_end - t_write)          # WRITE start -> its last sample rendered
+            self.add('hift_lag_ms', t_end - t_sub)               # producer finished the WRITE -> audio complete
 
     def _tokens(self):
         tk = self.tk
@@ -362,10 +393,18 @@ class SpeechChainWorker(Worker):
             yield int(self.rng.integers(0, self.vocab))
 
     def _emit(self, pcm):
-        self.chain['samples'] += int(pcm.shape[-1])
+        n = int(pcm.shape[-1])
+        self.chain['samples'] += n
+        if self.pcm_sink is not None and n:
+            self.pcm_sink.append(pcm.detach().clone())
 
     def one(self):
         t0 = time.perf_counter()
+        if self.ah is not None:
+            self.ah.tag = (self.chain['writes'], t0)
+            w0 = self.ah.stats['wait_sec']
+        else:
+            h0 = len(self.samples.get('hift_ms', []))
         self.tk.cond_prefill()
         for k in ('prefill_ms', 'prefill_fresh_ms', 'prefill_wrap_ms', 'reset_ms'):     # move into this worker
             v = self.tk.samples.pop(k, [])
@@ -376,16 +415,36 @@ class SpeechChainWorker(Worker):
         self.dec.flush_write(self._emit)
         self.chain['writes'] += 1
         self.chain['blocks'] += self.dec.blocks - b0
-        self.add('write_ms', time.perf_counter() - t0)
+        dt = time.perf_counter() - t0
+        self.add('write_ms', dt)
+        if self.ah is not None:
+            self.add('hift_wait_ms', self.ah.stats['wait_sec'] - w0)    # producer blocked on a full HiFT queue
+        else:                                                            # serial: audio is complete at WRITE end
+            self.add('audio_ready_ms', dt)
+            self.add('hift_write_ms', sum(self.samples.get('hift_ms', [])[h0:]))
+
+    def drain(self):
+        if self.ah is not None:
+            self.ah.drain()
 
     def take(self):
+        self.drain()                                     # every queued HiFT block rendered and counted
+        wall = self.pace['wall']
         out = super().take()
         out['_prefill'] = self.tk.take()['_prefill']
         c, self.chain = self.chain, dict(writes=0, blocks=0, samples=0)
         audio = c['samples'] / 24000.0
         out['_chain'] = dict(writes=c['writes'], write_tokens=self.write_tokens, flow_hift_blocks=c['blocks'],
                              audio_sec=round(audio, 2), hift_device=self.hift.device,
-                             flow_device=self.flow.estimator.device)
+                             flow_device=self.flow.estimator.device, hift_async=self.hift_async,
+                             wall_sec=round(wall, 2),
+                             audio_x_realtime=round(audio / wall, 3) if wall else None,
+                             writes_per_sec=round(c['writes'] / wall, 3) if wall else None)
+        if self.ah is not None:
+            st = self.ah.stats
+            out['_chain'].update(hift_blocks=st['blocks'], hift_max_queue=st['max_queue'],
+                                 hift_max_pending=self.ah.q.maxsize)
+            self.ah.stats = dict(blocks=0, wait_sec=0.0, max_queue=0)
         return out
 
 
@@ -402,6 +461,13 @@ def chunk_budget(phase, workers, chunk_ms, tokens_per_chunk):
             cost = tokens_per_chunk * step + n_pre * pre
             out[w.name] = dict(cost_ms=round(cost, 1), formula=f'{tokens_per_chunk} x step_p95 {step} + '
                                                                f'{n_pre:.2f} x prefill_p95 {pre}')
+        elif w.name == 'speech' and getattr(w, 'hift_async', False):
+            v, h = st.get('write_ms', {}).get('p95'), st.get('hift_write_ms', {}).get('p95')
+            if v is None:
+                continue
+            out[w.name] = dict(cost_ms=round(max(v, h or 0.0), 1),
+                               formula=f'max(write_ms p95 {v}, hift_write_ms p95 {h}) (async HiFT: two pipelined '
+                                       f'stages, the slower one bounds the throughput)')
         else:
             key = dict(thinker='round_ms', flow='call_ms', hift='feed_ms', encoder='chunk_ms', speech='write_ms')[w.name]
             v = st.get(key, {}).get('p95')
@@ -477,8 +543,17 @@ def main():
     ap.add_argument('--write_tokens', type=int, default=48, help='--chain: speech tokens per WRITE')
     ap.add_argument('--talker_cond_len', type=int, default=17, help='cond prefill length')
     ap.add_argument('--talker_reset_at_wrap', action='store_true',
-                    help='reset the Talker graph before a prefill that would wrap the ring (default on with --chain)')
-    ap.add_argument('--no_reset_at_wrap', action='store_true', help='--chain: keep the ring-wrap prefill split')
+                    help='= --talker_wrap reset (reset the Talker graph before a prefill that would wrap the ring)')
+    ap.add_argument('--no_reset_at_wrap', action='store_true', help='= --talker_wrap steps (LIV-011 name)')
+    # LIV-013
+    ap.add_argument('--talker_wrap', default=None, choices=['split2', 'steps', 'reset'],
+                    help='ring-wrap prefill: split2 (default since LIV-013: <= 2 pieces at the ring boundary), steps '
+                         '(upstream: room + single steps), reset (reset the graph before a wrapping prefill); '
+                         '--talker_reset_at_wrap = reset, --no_reset_at_wrap = steps (kept for old commands)')
+    ap.add_argument('--hift_async', action='store_true',
+                    help='--chain: HiFT in its own thread (runtime/async_hift.py), overlapping the next WRITE')
+    ap.add_argument('--hift_max_pending', type=int, default=4, help='--hift_async: queued HiFT blocks before the '
+                                                                   'producer blocks')
     ap.add_argument('--gpu_priority', action='store_true', help='MODEL_PRIORITY: Talker HIGH, Flow / HiFT LOW')
     for w in ('talker', 'flow', 'hift'):
         ap.add_argument(f'--{w}_priority', default=None, choices=['HIGH', 'MEDIUM', 'LOW'])
@@ -487,6 +562,10 @@ def main():
     ap.add_argument('--flow_precision', default=None, choices=['f16', 'f32'])
     ap.add_argument('--hift_precision', default=None, choices=['f16', 'f32'])
     a = ap.parse_args()
+    if a.talker_wrap is None:
+        a.talker_wrap = 'reset' if a.talker_reset_at_wrap else ('steps' if a.no_reset_at_wrap else 'split2')
+    if a.hift_async and not a.chain:
+        raise SystemExit('--hift_async needs --chain')
     if a.gpu_priority:
         a.talker_priority = a.talker_priority or 'HIGH'
         a.flow_priority = a.flow_priority or 'LOW'
@@ -535,13 +614,14 @@ def main():
         from runtime.ov_hift import OVHiFT
         lens = [x if x == 'dyn' else int(x) for x in a.talker_lens] if a.talker_lens else None
         tk = TalkerWorker(a.talker_ir, a.talker_device, cfg(a.talker_device, 'talker'), core, lens,
-                          cond_len=a.talker_cond_len, reset_at_wrap=not a.no_reset_at_wrap)
+                          cond_len=a.talker_cond_len, wrap=a.talker_wrap)
         t0 = time.perf_counter()
         fl = OVFlow(a.flow_ir, a.flow_device, config=cfg(a.flow_device, 'flow'), core=core, buckets=bk(a.flow_buckets))
         oh = OVHiFT(a.hift_ir, hift, a.hift_device, config=cfg(a.hift_device, 'hift'), core=core,
                     buckets=bk(a.hift_buckets))
         res['chain_decoder_compile_sec'] = round(time.perf_counter() - t0, 2)
-        workers.append(SpeechChainWorker(tk, fl, oh, write_tokens=a.write_tokens))
+        workers.append(SpeechChainWorker(tk, fl, oh, write_tokens=a.write_tokens, hift_async=a.hift_async,
+                                         max_pending=a.hift_max_pending))
         workers[-1].device = a.talker_device
         res['talker_max_len'] = tk.max_len
         res['chain_devices'] = dict(talker=a.talker_device, flow=a.flow_device, hift=a.hift_device)
@@ -550,7 +630,7 @@ def main():
             lens = [x if x == 'dyn' else int(x) for x in a.talker_lens] if a.talker_lens else None
             workers.append(TalkerWorker(a.talker_ir, a.talker_device, cfg(a.talker_device, 'talker'), core, lens,
                                         prefill_every=a.talker_prefill_every, cond_len=a.talker_cond_len,
-                                        reset_at_wrap=a.talker_reset_at_wrap))
+                                        wrap=a.talker_wrap))
             workers[-1].device = a.talker_device
             res['talker_max_len'] = workers[-1].max_len
         if a.flow_ir:

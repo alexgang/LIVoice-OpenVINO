@@ -148,3 +148,84 @@ def test_ir_mem_tool_cpu(tmp_path):
             assert x['points']['compile']['rss_mb'] >= x['points']['import']['rss_mb'] - 50
         assert len(runs['all']['items']) == (2 if comp == 'hift' else 3)          # flow: 2 dit buckets + flow_pre
         assert runs['single']['items'] == ([f'hift_T64'] if comp == 'hift' else ['flow_dit_T64'])
+
+
+# ------------------------------------------------------------------ (1) async HiFT in the speech chain
+@pytest.fixture(scope='module')
+def cosy_irs(tmp_path_factory):
+    from tiny_cosy import tiny_flow, tiny_hift
+    from export.export_flow import export_flow
+    from export.export_hift import export_hift
+    d = tmp_path_factory.mktemp('cosy13')
+    h = tiny_hift()
+    export_hift(h, str(d / 'h'), 'fp16', buckets=(64, 128), log=lambda *_: None)
+    export_flow(tiny_flow(), str(d / 'f'), 'fp16', buckets=(64, 128, 256), log=lambda *_: None)
+    return str(d / 'f'), str(d / 'h'), h
+
+
+def _chain(tk_ir, cosy_irs, hift_async, writes=5, **kw):
+    import openvino as ov
+    from bench import concurrency as cc
+    from runtime.ov_flow import OVFlow
+    from runtime.ov_hift import OVHiFT
+    from tiny_cosy import tiny_hift
+    flow_ir, hift_ir, _ = cosy_irs
+    core = ov.Core()
+    f32 = {'INFERENCE_PRECISION_HINT': 'f32'}
+    tk = cc.TalkerWorker(tk_ir, 'CPU', f32, core, ['dyn'], cond_len=3, wrap='split2')
+    fl = OVFlow(flow_ir, 'CPU', buckets=(64, 128, 256), core=core)
+    oh = OVHiFT(hift_ir, tiny_hift(), 'CPU', buckets=(64, 128, 256), core=core)   # fresh host state per run
+    sink = []
+    w = cc.SpeechChainWorker(tk, fl, oh, write_tokens=30, prompt_tokens=10, hift_async=hift_async, pcm_sink=sink,
+                             **kw)
+    w.device = 'CPU'
+    for _ in range(writes):
+        w.one()
+    return w, w.take(), sink
+
+
+def test_hift_async_identical_wav(tk_ir, cosy_irs):
+    """Same seeds, serial vs async HiFT: the emitted wav is identical sample for sample (order, block boundaries,
+    flush_tail / crop state), and the end-of-WRITE length check holds in both."""
+    _, ser, pcm_s = _chain(tk_ir, cosy_irs, False)
+    w, asy, pcm_a = _chain(tk_ir, cosy_irs, True, max_pending=2)
+    a, b = torch.cat(pcm_s, -1), torch.cat(pcm_a, -1)
+    assert a.shape == b.shape and a.shape[-1] == 5 * 30 * 2 * 480
+    assert torch.equal(a, b)
+    assert [p.shape[-1] for p in pcm_s] == [p.shape[-1] for p in pcm_a]                 # same block boundaries
+    assert ser['_chain']['audio_sec'] == asy['_chain']['audio_sec'] and asy['_chain']['hift_async']
+    assert asy['_chain']['flow_hift_blocks'] == ser['_chain']['flow_hift_blocks'] == asy['_chain']['hift_blocks']
+    for k in ('audio_ready_ms', 'hift_lag_ms', 'hift_write_ms', 'hift_wait_ms'):
+        assert asy[k]['n'] == 5, k
+    assert asy['hift_queue_ms']['n'] == asy['_chain']['hift_blocks'] >= 5
+    assert ser['audio_ready_ms']['n'] == 5 and ser['hift_write_ms']['n'] == 5 and 'hift_lag_ms' not in ser
+    assert asy['_chain']['hift_max_queue'] <= 2
+    b = __import__('bench.concurrency', fromlist=['x']).chunk_budget(dict(speech=asy), [w], 1920, 48)
+    assert 'max(write_ms' in b['stages']['speech']['formula']
+    w.ah.close()
+
+
+def test_hift_async_error_propagates(tk_ir, cosy_irs):
+    from runtime.async_hift import AsyncHiFT
+
+    class Bad:
+        scale, total_samples, total_frames = 480, 0, 0
+
+        def feed(self, mel, finalize=False, flush_tail=False):
+            raise ValueError('boom')
+    ah = AsyncHiFT(Bad())
+    ah.feed(torch.zeros(1, 80, 4))
+    with pytest.raises(RuntimeError, match='boom'):
+        ah.drain()
+    ah.close()
+
+
+def test_concurrency_cli_chain_async(tk_ir, cosy_irs, tmp_path):
+    from test_thinker_tiny import ROOT_M
+    from tiny_cosy import tiny_hift
+    flow_ir, hift_ir, _ = cosy_irs
+    # --model_dir is needed for the torch HiFT host parts; the tiny test has none -> exercise the CLI wiring only
+    out = tmp_path / 'c.json'
+    r = subprocess.run([sys.executable, '-m', 'bench.concurrency', '--talker_ir', tk_ir, '--hift_async',
+                        '--out', str(out)], cwd=ROOT_M, capture_output=True, text=True)
+    assert r.returncode != 0 and '--hift_async needs --chain' in r.stderr
