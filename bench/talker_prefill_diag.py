@@ -12,6 +12,13 @@ Two hypotheses, measured separately (Talker alone, synthetic inputs, same graph 
   B. idle gaps: paced = one step per 40 ms, the GPU idles in between (clock / power state).  `by_gap`: step_ms and a
      fresh (non-wrapping) prefill_ms after N steps spaced by gap_ms.
 Also `fresh_vs_wrap`: summary of A, and `verdict` (which one explains a p95 of several hundred ms).
+LIV-013:
+  --wraps split2 steps   run the whole diagnosis once per ring-wrap prefill policy (runtime/ov_talker.py
+           wrap_prefill; default both): result per policy in `modes`, side by side in `compare` (fresh / wrap
+           prefill p50, pieces at the wrapping positions, step p50 / p95).
+  `step_by_position`: step_ms at a few ring positions (64, M/2, M-1, M+76; graph cost does not depend on pos, the
+           KV slot count M does) -> run once per IR (e.g. talker_int8_m512 and talker_int8_m1024) to compare
+           the per-step cost of max_len 512 vs 1024 (`step_p50_mean`).
 Hold MACHINE_LOCK (timing).
 """
 import argparse
@@ -41,9 +48,9 @@ def stats(ts):
 
 
 class Diag:
-    def __init__(self, ir, comp, seed=0):
+    def __init__(self, ir, comp, seed=0, wrap='steps'):
         from runtime.ov_talker import OVTalkerDecodeGraph
-        self.g = OVTalkerDecodeGraph(compiled=comp, ring=True, pin_sos=True, on_nan='raise')
+        self.g = OVTalkerDecodeGraph(compiled=comp, ring=True, pin_sos=True, on_nan='raise', wrap_prefill=wrap)
         self.meta = comp['meta']
         self.M = int(self.meta['max_len'])
         self.D = int(self.meta['hidden_size'])
@@ -77,24 +84,31 @@ class Diag:
         return time.perf_counter() - a
 
 
-def run(ir, comp, cond_len=17, positions=None, gaps_ms=(0, 40, 200), reps=5, gap_steps=12):
-    d = Diag(ir, comp)
+def _goto(d, p):
     M = d.M
-    positions = positions or [1, 256, 512, M - 124, M - cond_len - 7, M - cond_len, M - cond_len + 1,
-                              M - cond_len + 8, M + 76]
-    res = dict(max_len=M, cond_len=cond_len, wrap_from_pos=M - cond_len + 1, by_position={}, by_gap={})
+    if p <= M:
+        d.restart(p)
+    else:                                                    # beyond max_len: fill, then single steps past the end
+        d.restart(M - 1)
+        while d.g.pos < p:
+            d.step()
+
+
+def run(ir, comp, cond_len=17, positions=None, gaps_ms=(0, 40, 200), reps=5, gap_steps=12, wrap='steps',
+        step_positions=None, step_n=8):
+    d = Diag(ir, comp, wrap=wrap)
+    M = d.M
+    positions = positions or [1, min(256, M // 4), M // 2, M - 124, M - cond_len - 7, M - cond_len,
+                              M - cond_len + 1, M - cond_len + 8, M + 76]
+    res = dict(max_len=M, cond_len=cond_len, wrap_from_pos=M - cond_len + 1, wrap_mode=wrap, by_position={},
+               by_gap={}, step_by_position={})
     d.restart(1)
     d.prefill(cond_len)                                      # warm-up
     d.step()
     for p in positions:
         ts, pieces = [], []
         for _ in range(reps):
-            if p <= M:
-                d.restart(p)
-            else:                                            # beyond max_len: fill, then single steps past the end
-                d.restart(M - 1)
-                while d.g.pos < p:
-                    d.step()
+            _goto(d, p)
             dt, k = d.prefill(cond_len)
             ts.append(dt)
             pieces.append(k)
@@ -112,6 +126,15 @@ def run(ir, comp, cond_len=17, positions=None, gaps_ms=(0, 40, 200), reps=5, gap
             pf.append(d.prefill(cond_len)[0])
         res['by_gap'][str(gap)] = dict(step_ms=stats(st), prefill_fresh_ms=stats(pf))
         print('[gap]', gap, json.dumps(res['by_gap'][str(gap)]), flush=True)
+    for p in (step_positions or [64, M // 2, M - 1, M + 76]):
+        ts = []
+        for _ in range(max(1, reps // 2)):
+            _goto(d, p)
+            ts += [d.step() for _ in range(step_n)]
+        res['step_by_position'][str(p)] = stats(ts)
+        print('[step]', p, json.dumps(res['step_by_position'][str(p)]), flush=True)
+    sp = [v['p50'] for v in res['step_by_position'].values() if v.get('n')]
+    res['step_p50_mean'] = round(float(np.mean(sp)), 2) if sp else None
     fresh = [v['prefill_ms']['p50'] for v in res['by_position'].values() if not v['wraps']]
     wrap = [v['prefill_ms']['p50'] for v in res['by_position'].values() if v['wraps']]
     res['fresh_vs_wrap'] = dict(fresh_p50_mean=round(float(np.mean(fresh)), 2) if fresh else None,
@@ -137,6 +160,9 @@ def main(argv=None):
     ap.add_argument('--gaps_ms', type=float, nargs='*', default=[0, 40, 200])
     ap.add_argument('--gap_steps', type=int, default=12)
     ap.add_argument('--reps', type=int, default=5)
+    ap.add_argument('--wraps', nargs='+', default=['split2', 'steps'], choices=['split2', 'steps'],
+                    help='ring-wrap prefill policies to measure (LIV-013)')
+    ap.add_argument('--step_positions', type=int, nargs='*', default=None)
     ap.add_argument('--no_turbo', action='store_true')
     ap.add_argument('--timing_valid', default='unknown')
     ap.add_argument('--out', required=True)
@@ -150,8 +176,21 @@ def main(argv=None):
     comp = compile_talker(a.ir_dir, a.device, lens=lens, config=cfg, core=core)
     out = dict(ov=ov.__version__, devices=device_names(core), args=vars(a), timing_valid=a.timing_valid,
                compile_sec=round(time.perf_counter() - t0, 2))
-    out.update(run(a.ir_dir, comp, a.cond_len, a.positions, a.gaps_ms, a.reps, a.gap_steps))
-    print(json.dumps(dict(fresh_vs_wrap=out['fresh_vs_wrap'], verdict=out['verdict'])))
+    out['modes'], out['compare'] = {}, {}
+    for w in a.wraps:
+        r = run(a.ir_dir, comp, a.cond_len, a.positions, a.gaps_ms, a.reps, a.gap_steps, wrap=w,
+                step_positions=a.step_positions)
+        out['modes'][w] = r
+        wr = {p: v for p, v in r['by_position'].items() if v['wraps']}
+        out['compare'][w] = dict(max_len=r['max_len'], fresh_p50_mean=r['fresh_vs_wrap']['fresh_p50_mean'],
+                                 wrap_p50_mean=r['fresh_vs_wrap']['wrap_p50_mean'],
+                                 wrap_p95_max=max((v['prefill_ms']['p95'] for v in wr.values()), default=None),
+                                 wrap_pieces={p: v['pieces'] for p, v in wr.items()},
+                                 step_p50_mean=r['step_p50_mean'],
+                                 step_p95_max=max((v['p95'] for v in r['step_by_position'].values()
+                                                   if v.get('n')), default=None))
+    out.update({k: v for k, v in out['modes'][a.wraps[0]].items()})       # top level = first policy (LIV-011 keys)
+    print(json.dumps(dict(compare=out['compare'], verdict=out['verdict'])))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8') as f:
         json.dump(out, f, indent=1, default=str)

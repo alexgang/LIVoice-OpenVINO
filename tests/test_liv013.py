@@ -229,3 +229,18 @@ def test_concurrency_cli_chain_async(tk_ir, cosy_irs, tmp_path):
     r = subprocess.run([sys.executable, '-m', 'bench.concurrency', '--talker_ir', tk_ir, '--hift_async',
                         '--out', str(out)], cwd=ROOT_M, capture_output=True, text=True)
     assert r.returncode != 0 and '--hift_async needs --chain' in r.stderr
+
+
+# ------------------------------------------------------------------ (3) prefill diag: wrap policies, step by position
+def test_prefill_diag_wraps_and_steps(tk_ir, tmp_path):
+    from test_thinker_tiny import ROOT_M
+    out = tmp_path / 'd.json'
+    r = subprocess.run([sys.executable, '-m', 'bench.talker_prefill_diag', '--ir_dir', tk_ir, '--device', 'CPU',
+                        '--cond_len', '5', '--positions', '1', '6', '9', '14', '--gaps_ms', '0', '--reps', '2',
+                        '--gap_steps', '2', '--out', str(out)], cwd=ROOT_M, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    j = json.loads(out.read_text(encoding='utf-8'))
+    c = j['compare']
+    assert set(c) == {'split2', 'steps'} and j['wrap_mode'] == 'split2'
+    assert max(c['split2']['wrap_pieces'].values()) <= 2 < max(c['steps']['wrap_pieces'].values())
+    assert c['split2']['step_p50_mean'] and set(j['step_by_position']) == {'64', '6', '11', '88'}
