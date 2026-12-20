@@ -19,6 +19,16 @@ Buckets: static T buckets, or 'dyn' (dynamic T, no reshape at all).  A bucket th
 export (meta static_irs, hift_T<b>.xml, LIV-010) is compiled as is; any other bucket (lazy above the largest,
 rounded to bucket_step, or IRs exported before LIV-010) reshapes hift.xml.  IRs exported before LIV-010 still
 contain the Interpolate that the GPU plugin cannot build statically -> re-export, or use --buckets dyn.
+
+LIV-011 (A, Panther Lake GPU, OV 2026.5.1): the LIV-010 IR still fails on GPU -- static buckets give all-zero /
+NaN wav, the dynamic graph raises "could not create a primitive descriptor for the concat primitive" at infer.
+Not reproducible on Iris Xe (see tools/hift_gpu_repro.py, tools/ov_bisect.py).  Until that is fixed the default
+HiFT placement is CPU (runtime/devices.py DEFAULT_PLACEMENT; CPU: stream SNR 51.5 dB on A).  Extras here:
+  * on_nan: 'count' (default: count non-finite outputs in stats['nonfinite_calls'], return them as is),
+    'raise' (FloatingPointError) or 'fallback' (compile the same bucket on CPU f32 once, re-run, keep using CPU;
+    stats['fallbacks']).
+  * dump_feeds=DIR: the OV feeds (x, s_stft) of the first `dump_max` calls are written as npz
+    (<tag>_<n>_T<bucket>.npz, keys = input names) -> tools/ov_bisect.py --inputs.
 """
 import json
 import logging
@@ -47,8 +57,8 @@ def default_config(device, precision=None):
 
 
 class OVHiFT:
-    def __init__(self, ir_dir, hift, device='GPU.0', buckets=None, config=None, core=None, precision=None,
-                 bucket_step=128):
+    def __init__(self, ir_dir, hift, device='CPU', buckets=None, config=None, core=None, precision=None,
+                 bucket_step=128, on_nan='count', dump_feeds=None, dump_tag='hift', dump_max=1):
         import openvino as ov
         self.core = core or ov.Core()
         self.ir_dir = ir_dir
@@ -69,8 +79,14 @@ class OVHiFT:
         self.dyn = buckets == 'dyn'
         self.buckets = [] if self.dyn else sorted(int(b) for b in (buckets or self.meta.get('buckets') or [256]))
         self.bucket_step = int(bucket_step)
+        if on_nan not in ('count', 'raise', 'fallback'):
+            raise ValueError(f'on_nan must be count / raise / fallback, got {on_nan!r}')
+        self.on_nan = on_nan
+        self.dump_feeds, self.dump_tag, self.dump_max = dump_feeds, dump_tag, int(dump_max)
         self.compiled, self.requests, self.compile_sec, self.static_ir = {}, {}, {}, {}
-        self.stats = dict(calls=0, sec=0.0, host_sec=0.0, by_bucket={}, lazy_compiles=0)
+        self.stats = dict(calls=0, sec=0.0, host_sec=0.0, by_bucket={}, lazy_compiles=0, nonfinite_calls=0,
+                          fallbacks=0, dumped=0)
+        self._cpu = {}
         if self.dyn:
             self._compile('dyn')
         else:
@@ -102,6 +118,15 @@ class OVHiFT:
         self.requests[key] = cm.create_infer_request()
         self.compile_sec[key] = round(time.perf_counter() - t0, 2)
         log.info('hift %s compiled on %s in %.1fs', key, self.device, self.compile_sec[key])
+
+    def _cpu_request(self, key):
+        import openvino as ov
+        static_ir = (self.meta.get('static_irs') or {}).get(str(key)) if key != 'dyn' else None
+        model = self.core.read_model(os.path.join(self.ir_dir, static_ir or 'hift.xml'))
+        if not static_ir and key != 'dyn':
+            model.reshape({'x': ov.PartialShape([1, self.meta['n_mel'], key]),
+                           's_stft': ov.PartialShape([1, self.n_fft + 2, key * self.up + 1])})
+        return self.core.compile_model(model, 'CPU', {'INFERENCE_PRECISION_HINT': 'f32'}).create_infer_request()
 
     def bucket_for(self, T):
         if self.dyn:
@@ -139,11 +164,36 @@ class OVHiFT:
         xb[..., :T] = x.detach().to(torch.float32).cpu().numpy()
         sb = np.zeros((1, self.n_fft + 2, Tb * self.up + 1), np.float32)
         sb[..., :nf] = s_stft
-        req = self.requests[key]
+        feeds = {'x': xb, 's_stft': sb}
+        if self.dump_feeds and self.stats['dumped'] < self.dump_max:
+            os.makedirs(self.dump_feeds, exist_ok=True)
+            np.savez(os.path.join(self.dump_feeds, f"{self.dump_tag}_{self.stats['dumped']}_T{key}.npz"), **feeds)
+            self.stats['dumped'] += 1
+        req = self._cpu[key] if key in self._cpu else self.requests[key]
         t1 = time.perf_counter()
-        req.infer({'x': xb, 's_stft': sb})
+        try:
+            req.infer(feeds)
+        except RuntimeError as e:                    # LIV-010 A: dyn graph "concat primitive" error at infer
+            if self.on_nan != 'fallback' or key in self._cpu:
+                raise
+            log.warning('hift infer failed on %s (bucket %s): %s -> CPU f32 for this bucket', self.device, key,
+                        str(e).splitlines()[-1] if str(e) else e)
+            self._cpu[key] = req = self._cpu_request(key)
+            self.stats['fallbacks'] += 1
+            req.infer(feeds)
         t2 = time.perf_counter()
-        y = torch.from_numpy(np.array(req.get_tensor('y').data[:, :, :nf], dtype=np.float32))
+        y = np.array(req.get_tensor('y').data[:, :, :nf], dtype=np.float32)
+        if not np.isfinite(y).all():
+            self.stats['nonfinite_calls'] += 1
+            if self.on_nan == 'raise':
+                raise FloatingPointError(f'hift produced non-finite output on {self.device} (bucket {key})')
+            if self.on_nan == 'fallback' and key not in self._cpu:
+                log.warning('hift non-finite on %s (bucket %s) -> CPU f32 for this bucket', self.device, key)
+                self._cpu[key] = self._cpu_request(key)
+                self.stats['fallbacks'] += 1
+                self._cpu[key].infer(feeds)
+                y = np.array(self._cpu[key].get_tensor('y').data[:, :, :nf], dtype=np.float32)
+        y = torch.from_numpy(y)
         k = self.n_fft // 2 + 1
         wav = h._istft(torch.exp(y[:, :k, :]), torch.sin(y[:, k:, :]))
         if finalize is False:

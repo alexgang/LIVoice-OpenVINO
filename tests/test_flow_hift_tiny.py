@@ -176,10 +176,21 @@ def test_bench_flow_hift_vocode(flow, hift, flow_ir, hift_ir, ov_flow, tmp_path)
     assert [r['id'] for r in rows] == ['a'] and rows[0]['audio'] == str(wav)
     o_h = OVHiFT(hift_ir, hift, 'CPU', buckets=(64, 128, 256))
     fake_spk = lambda w: np.ones(192, np.float32)                                          # noqa: E731
-    out = vp.run_vocode(dict(ode_steps=5, save_wav=str(tmp_path / 'wav')), flow, hift, rows,
+    man = tmp_path / 'asr.jsonl'
+    out = vp.run_vocode(dict(ode_steps=5, save_wav=str(tmp_path / 'wav'), asr_manifest=str(man), share_noise=True),
+                        flow, hift, rows,
                         dict(campplus=fake_spk), (ov_flow, o_h))
     it = out['items'][0]
-    assert it['offline']['snr_db'] > 25 and it['live']['snr_db'] > 25, it
+    # LIV-011: aligned metrics (same noise table, same HiFT host parts / source)
+    assert out['conditions']['noise']['shared'] and out['conditions']['hift_host_shared']
+    assert it['offline']['mel']['cos_centered'] > 0.999 and it['live']['mel']['cos_centered'] > 0.999, it
+    assert it['hift_on_ref_mel']['snr_db'] > 40 and it['shared_source']['snr_db'] > 25, it
+    assert it['offline']['raw_snr_db'] > 25 and it['live']['raw_snr_db'] > 25, it
+    assert it['offline']['f0']['voiced_agree'] > 0.95 and it['offline']['health']['ok']
+    assert it['offline']['env_corr'] > 0.99 and out['summary']['offline_env_corr_min'] > 0.99
+    assert out['summary']['ov_wav_bad'] == 0 and out['summary']['offline_lsd_max'] < 2
+    rows_m = [json.loads(x) for x in man.read_text(encoding='utf-8').splitlines()]
+    assert {r['kind'] for r in rows_m} == {'ov', 'ref', 'ov_live', 'ref_live'} and all(r['ok'] for r in rows_m)
     assert (tmp_path / 'wav' / 'a_ov_live.wav').exists() and (tmp_path / 'wav' / 'a_ref.wav').exists()
 
 
@@ -272,13 +283,16 @@ def test_npu_compile_watchdog(tmp_path, monkeypatch):
 
 
 def test_cli_hift_dyn_and_default_device(hift_ir, tmp_path, monkeypatch):
-    """hift bench defaults to GPU.0 (no --device); here forced to CPU, --buckets dyn reported, static_ir map."""
+    """hift bench defaults to CPU since LIV-011 (DEFAULT_PLACEMENT; GPU HiFT broken on A), --buckets dyn reported,
+    static_ir map."""
     import argparse
     from bench import component_parity as cp
     seen = {}
     monkeypatch.setattr(cp, '_run_decoder_component',
                         lambda a, opt, out, rng, core: seen.update(dev=a.device, cb=opt['on_compiled']) or {})
-    for argv, dev in ((['hift', '--ir_dir', hift_ir, '--model_dir', 'M', '--out', str(tmp_path / 'h.json')], 'GPU.0'),
+    for argv, dev in ((['hift', '--ir_dir', hift_ir, '--model_dir', 'M', '--out', str(tmp_path / 'h.json')], 'CPU'),
+                      (['hift', '--ir_dir', hift_ir, '--model_dir', 'M', '--device', 'GPU.0', '--out',
+                        str(tmp_path / 'g.json')], 'GPU.0'),
                       (['frontend', '--model_dir', 'M', '--out', str(tmp_path / 'f.json')], 'CPU')):
         monkeypatch.setattr(sys, 'argv', ['cp'] + argv)
         assert cp.main() == 0 and seen['dev'] == dev and seen['cb'] is None

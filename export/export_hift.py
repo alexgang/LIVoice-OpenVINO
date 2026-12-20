@@ -32,7 +32,8 @@ from export.hift_step import HiFTBodyOV  # noqa: E402
 DEFAULT_BUCKETS = (256, 384, 512, 640, 768, 896)
 
 
-def export_hift(hift, out_dir, weights='fp16', buckets=DEFAULT_BUCKETS, log=print, static=True):
+def export_hift(hift, out_dir, weights='fp16', buckets=DEFAULT_BUCKETS, log=print, static=True,
+                upsample='broadcast'):
     """hift: upstream CausalHiFTGenerator (not modified; its f0 predictor / source module keep serving the host)."""
     import openvino as ov
     os.makedirs(out_dir, exist_ok=True)
@@ -40,12 +41,13 @@ def export_hift(hift, out_dir, weights='fp16', buckets=DEFAULT_BUCKETS, log=prin
     t0 = time.perf_counter()
     # Traced as is: weight_norm parametrizations become constant subgraphs that OV folds (removing them would
     # mutate the shared dynamically-created parametrized classes of the caller's modules, even on a deepcopy).
-    body = HiFTBodyOV(hift.float().eval()).eval()     # forward never touches f0_predictor / m_source
+    body = HiFTBodyOV(hift.float().eval(), upsample=upsample).eval()     # forward never touches f0_predictor / m_source
     meta = dict(component='hift', n_mel=body.n_mel, n_fft=body.n_fft, hop_len=int(hift.istft_params['hop_len']),
                 up=body.up, upsample_rates=[int(u) for u in hift.upsample_rates],
                 conv_pre_look_right=int(hift.conv_pre_look_right), audio_limit=float(hift.audio_limit),
                 sampling_rate=int(hift.sampling_rate), samples_per_frame=body.up * int(hift.istft_params['hop_len']),
                 buckets=[int(b) for b in buckets], weights=dict(mode=weights or 'fp16', in_memory=True),
+                upsample=upsample,
                 inputs=body.input_names(), outputs=body.output_names())
 
     def convert(T, static):
@@ -91,12 +93,14 @@ def main():
     ap.add_argument('--weights', default='fp16', choices=['fp16', 'int8_asym', 'int8_sym'])
     ap.add_argument('--buckets', type=int, nargs='+', default=list(DEFAULT_BUCKETS))
     ap.add_argument('--no_static', action='store_true', help='skip the per-bucket static IRs (hift_T<b>.xml)')
+    ap.add_argument('--upsample', default='broadcast', choices=['broadcast', 'gather'],
+                    help='nearest repeat of CausalConv1dUpsample as Broadcast+Reshape (LIV-010) or Gather (LIV-011)')
     a = ap.parse_args()
     from export.upstream_load import load_flow_hift, peak_rss_mb
     t0 = time.perf_counter()
     _, hift, dec_dir, yaml = load_flow_hift(a.model_dir, keep=('hift',), decoder_dir=a.decoder_dir)
     print(f'loaded hift from {dec_dir} ({yaml}) in {time.perf_counter() - t0:.1f}s, peak {peak_rss_mb()} MiB')
-    meta = export_hift(hift, a.out, a.weights, a.buckets, static=not a.no_static)
+    meta = export_hift(hift, a.out, a.weights, a.buckets, static=not a.no_static, upsample=a.upsample)
     del hift
     gc.collect()
     meta.update(export_sec=round(time.perf_counter() - t0, 1), peak_rss_mb=peak_rss_mb(), decoder_yaml=yaml)

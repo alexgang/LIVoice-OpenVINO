@@ -10,6 +10,35 @@ import sys
 
 APP_DIR = os.environ.get('LIV_APP_DIR', 'C:/Users/Trekker-PTL/confucius4-openvino/app')
 
+# Default stage placement (LIV-011).  HiFT = CPU: on A (Panther Lake GPU, OV 2026.5.1) the LIV-010 HiFT IR gives
+# all-zero / NaN output with static buckets and a "concat primitive" error with the dynamic graph, while CPU f32 is
+# 51.5 dB.  Switch: pass a device explicitly (bench --hift_device / --device), or env LIV_HIFT_DEVICE=GPU.0.
+DEFAULT_PLACEMENT = dict(thinker='NPU', talker='GPU.0', flow='GPU.0', encoder='CPU', frontend='CPU',
+                         hift=os.environ.get('LIV_HIFT_DEVICE', 'CPU'))
+
+
+def parse_kv(items):
+    """['KEY=VALUE', ...] -> compile config dict; YES/TRUE/NO/FALSE -> bool, numbers -> int/float, else str."""
+    out = {}
+    for it in items or []:
+        k, sep, v = it.partition('=')
+        if not sep:
+            raise ValueError(f'config item needs KEY=VALUE, got {it!r}')
+        lv = v.strip().lower()
+        if lv in ('yes', 'true'):
+            out[k] = True
+        elif lv in ('no', 'false'):
+            out[k] = False
+        else:
+            try:
+                out[k] = int(v)
+            except ValueError:
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    out[k] = v
+    return out
+
 
 def _supported(core, device):
     try:

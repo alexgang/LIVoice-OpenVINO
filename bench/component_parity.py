@@ -410,7 +410,7 @@ def _run_decoder_component(a, opt, out, rng, core):
         t0 = time.perf_counter()
         _, hift, _, _ = load_flow_hift(a.model_dir, keep=('hift',), decoder_dir=a.decoder_dir)
         out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
-        res = vp.run_hift(opt, hift, None, rng, core)
+        res = vp.run_hift(dict(opt, on_nan=a.hift_on_nan, dump_feeds=a.dump_hift_feeds), hift, None, rng, core)
     elif a.component == 'frontend':
         d = _decoder_dir(a)
         wavs, names = _wav_list(a)
@@ -438,22 +438,27 @@ def _run_decoder_component(a, opt, out, rng, core):
         from runtime.ov_hift import OVHiFT
         if not (a.flow_ir and a.hift_ir and a.tokens_jsonl):
             raise SystemExit('vocode needs --flow_ir --hift_ir --tokens_jsonl')
-        flow, hift, d, _ = load_flow_hift(a.model_dir, decoder_dir=a.decoder_dir)
+        keep = ('hift',) if a.ov_only else ('flow', 'hift')
+        flow, hift, d, _ = load_flow_hift(a.model_dir, keep=keep, decoder_dir=a.decoder_dir)
         rows = vp.read_token_rows(a.tokens_jsonl, a.items, set(a.item_ids) if a.item_ids else None)
         if not rows:
             raise SystemExit(f'no rows with speech_tokens in {a.tokens_jsonl}')
         t0 = time.perf_counter()
         ov_pair = (OVFlow(a.flow_ir, a.device, pre_device=a.pre_device, buckets=a.buckets, config=opt['config'],
                           core=core, precision=a.precision),
-                   OVHiFT(a.hift_ir, hift, a.device,
+                   OVHiFT(a.hift_ir, hift, a.hift_device,
                           buckets=a.hift_buckets or (a.buckets if a.buckets == 'dyn' else None),
-                          config=opt['config'], core=core, precision=a.precision))
+                          config=opt['hift_config'], core=core, on_nan=a.hift_on_nan,
+                          dump_feeds=a.dump_hift_feeds, dump_tag='vocode'))
         out['compile_sec'] = round(time.perf_counter() - t0, 2)
+        out['hift_compile_config'] = {k: str(v) for k, v in opt['hift_config'].items()}
         if opt.get('on_compiled'):
             opt['on_compiled']()
         fe = dict(campplus=OVCampPlus(os.path.join(d, 'campplus.onnx'), core=core),
                   prompter=OVSourcePrompt(os.path.join(d, 'speech_tokenizer_v3.onnx'), core=core))
+        opt['share_noise'] = a.shared_noise
         res = vp.run_vocode(opt, flow, hift, rows, fe, ov_pair)
+        res['hift_stats'] = {k: v for k, v in ov_pair[1].stats.items() if k != 'by_bucket'}
     res['peak_rss_mb'] = peak_rss_mb()
     return res
 
@@ -494,8 +499,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('component', choices=['encoder', 'talker', 'flow', 'hift', 'frontend', 'vocode'])
     ap.add_argument('--ir_dir', default=None)
-    ap.add_argument('--device', default=None, help='default: encoder/talker NPU, flow/hift/vocode GPU.0, '
-                                                    'frontend CPU')
+    ap.add_argument('--device', default=None, help='default: encoder/talker NPU, flow/vocode GPU.0, hift/frontend '
+                                                    'CPU (LIV-011: HiFT GPU broken on A)')
     ap.add_argument('--npu_compile_timeout', type=float, default=600.0,
                     help='flow/hift/vocode on NPU: give up (rc 3, json written) if compiling takes longer; 0 = none')
     ap.add_argument('--out', required=True)
@@ -544,9 +549,30 @@ def main():
     ap.add_argument('--tokens_jsonl', default=None)
     ap.add_argument('--golden_wav_dir', default=None)
     ap.add_argument('--no_live', action='store_true')
+    # LIV-011
+    ap.add_argument('--hift_device', default=None, help='vocode: HiFT device (default runtime DEFAULT_PLACEMENT '
+                                                         '= CPU; the Flow uses --device)')
+    ap.add_argument('--hift_precision', default=None, choices=['f16', 'f32'],
+                    help='vocode: HiFT INFERENCE_PRECISION_HINT (default f32 on CPU, device default elsewhere)')
+    ap.add_argument('--hift_on_nan', default='count', choices=['count', 'raise', 'fallback'],
+                    help='OVHiFT on non-finite output / infer error: count it, raise, or fall back to CPU f32')
+    ap.add_argument('--dump_hift_feeds', default=None, help='dir: npz of the first OV HiFT feed (tools/ov_bisect)')
+    ap.add_argument('--extra_config', nargs='*', default=None,
+                    help='extra compile config KEY=VALUE for flow / hift / vocode device(s), e.g. '
+                         'GPU_DISABLE_WINOGRAD_CONVOLUTION=YES')
+    ap.add_argument('--shared_noise', action='store_true',
+                    help='vocode strict check: put the torch CFM noise table into the OV flow (default: OV keeps '
+                         'its exported rand_noise.npy; the difference is reported either way)')
+    ap.add_argument('--ov_only', action='store_true',
+                    help='vocode: intelligibility path -- OV wavs only (no torch reference), + --asr_manifest')
+    ap.add_argument('--asr_manifest', default=None, help='vocode: jsonl of the written wavs for tools/asr_roundtrip.py')
     a = ap.parse_args()
+    from runtime.devices import DEFAULT_PLACEMENT
     if a.device is None:
-        a.device = dict(encoder='NPU', talker='NPU', frontend='CPU').get(a.component, 'GPU.0')
+        a.device = dict(encoder='NPU', talker='NPU', frontend='CPU',
+                        hift=DEFAULT_PLACEMENT['hift']).get(a.component, 'GPU.0')
+    if a.hift_device is None:
+        a.hift_device = a.device if a.component == 'hift' else DEFAULT_PLACEMENT['hift']
     if a.buckets and a.buckets != ['dyn']:
         a.buckets = [int(b) for b in a.buckets]
     elif a.buckets == ['dyn']:
@@ -565,11 +591,22 @@ def main():
         raise SystemExit(f'{a.component} needs --model_dir (accuracy reference / HiFT host parts)')
     if a.component in ('encoder', 'talker', 'flow', 'hift') and not a.ir_dir:
         raise SystemExit('--ir_dir is required')
+    from runtime.devices import parse_kv
+    extra = parse_kv(a.extra_config)
     opt = dict(vars(a), config=cfg)
     if a.precision:
         opt['config'] = dict(cfg, INFERENCE_PRECISION_HINT=a.precision)
     elif a.device == 'CPU' and a.component in ('flow', 'hift', 'vocode'):
         opt['config'] = dict(cfg, INFERENCE_PRECISION_HINT='f32')
+    if a.component in ('flow', 'hift', 'vocode'):
+        opt['config'].update(extra)
+    if a.component == 'vocode':
+        hc, _ = compile_config(core, a.hift_device, turbo=not a.no_turbo, cache_dir=a.cache_dir)
+        if a.hift_precision or a.hift_device == 'CPU':
+            hc['INFERENCE_PRECISION_HINT'] = a.hift_precision or 'f32'
+        if not a.hift_device.startswith('CPU'):
+            hc.update(extra)
+        opt['hift_config'] = hc
     if a.component in ('flow', 'hift', 'frontend', 'vocode'):
         wd = _npu_compile_watchdog(a, out)
         opt['on_compiled'] = wd.cancel if wd else None

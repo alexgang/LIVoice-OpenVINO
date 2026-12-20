@@ -126,11 +126,20 @@ def decoder_host_cls():
     return DecoderHost
 
 
-def live_decode(host, tokens, ref, block_tokens=48, ode_steps=5, context_sec=10., anchor_sec=0.):
+def live_decode(host, tokens, ref, block_tokens=48, ode_steps=5, context_sec=10., anchor_sec=0., mel_out=None):
     """Upstream SlidingSpeechDecoder (live path, BoundedCausalHiFT) fed `block_tokens` per call, one WRITE ended by
-    finish().  Returns (pcm float32, per-feed wall seconds, decoder stats)."""
+    finish().  Returns (pcm float32, per-feed wall seconds, decoder stats).  mel_out (list): receives every new mel
+    block the decoder hands to the HiFT (= the live Flow output, in order)."""
     from inference.acoustic_window import SlidingSpeechDecoder
     dec = SlidingSpeechDecoder(host, context_sec=context_sec, ode_steps=ode_steps, anchor_sec=anchor_sec)
+    if mel_out is not None:
+        feed0 = dec.hift.feed
+
+        def feed(new_mel, *a, **k):
+            if new_mel.size(-1):
+                mel_out.append(new_mel.detach().clone())
+            return feed0(new_mel, *a, **k)
+        dec.hift.feed = feed
     out, ts = [], []
     emit = out.append
     for s in range(0, len(tokens), block_tokens):
@@ -313,8 +322,10 @@ def hift_accuracy(ref_hift, ov_hift, opt, rng, mel=None):
     w_ov, _, _ = hift_stream(ov_hift, mel, blocks)
     a, _ = ref_hift.inference(mel[:, :, :min(mel.shape[2], 500)], finalize=True)
     b, _ = ov_hift.inference(mel[:, :, :min(mel.shape[2], 500)], finalize=True)
-    res = dict(stream=dict(wav_metrics(w_ov, w_ref), crops=crops, blocks=len(blocks), mel_frames=int(mel.shape[2])),
-               offline_10s=wav_metrics(b.numpy(), a.numpy()), torch_ref_feed_ms=stats(t_ref))
+    res = dict(stream=dict(wav_metrics(w_ov, w_ref), crops=crops, blocks=len(blocks), mel_frames=int(mel.shape[2]),
+                           health=wav_health(w_ov)),
+               offline_10s=dict(wav_metrics(b.numpy(), a.numpy()), health=wav_health(b.numpy())),
+               torch_ref_feed_ms=stats(t_ref))
     if opt.get('save_wav'):
         save_wav(os.path.join(opt['save_wav'], 'hift_ref_stream.wav'), w_ref)
         save_wav(os.path.join(opt['save_wav'], 'hift_ov_stream.wav'), w_ov)
@@ -346,7 +357,8 @@ def run_hift(opt, hift, ref_hift=None, rng=None, core=None):
     if buckets and buckets != 'dyn':
         buckets = [int(b) for b in buckets]
     ov_h = OVHiFT(opt['ir_dir'], hift, opt['device'], buckets=buckets, config=opt.get('config'), core=core,
-                  precision=opt.get('precision'))
+                  precision=opt.get('precision'), on_nan=opt.get('on_nan') or 'count',
+                  dump_feeds=opt.get('dump_feeds'), dump_tag='hift')
     if opt.get('on_compiled'):
         opt['on_compiled']()
     res = dict(component='hift', compile_sec=dict({str(k): v for k, v in ov_h.compile_sec.items()},
@@ -360,6 +372,7 @@ def run_hift(opt, hift, ref_hift=None, rng=None, core=None):
     if not opt.get('skip_acc'):
         res['accuracy'] = hift_accuracy(ref_hift or hift, ov_h, opt, np.random.default_rng(1))
         print('[acc] hift', json.dumps(res['accuracy']))
+    res['hift_stats'] = {k: v for k, v in ov_h.stats.items() if k != 'by_bucket'}
     return res
 
 
@@ -500,17 +513,168 @@ def read_token_rows(tokens_jsonl, items_jsonl=None, ids=None):
     return out
 
 
+def share_flow_noise(ref_flow, ov_flow, share=True):
+    """The CFM noise table: upstream CausalConditionalCFM draws it in __init__ after set_all_random_seed(0); the OV
+    flow loads the copy saved at export (rand_noise.npy).  Report how far they differ and (share=True) put the
+    reference's exact table into the OV flow so both ODEs start from the same z (SlidingSpeechDecoder slices this
+    same attribute per window)."""
+    a = ref_flow.decoder.rand_noise.detach().float().cpu()
+    b = ov_flow.decoder.rand_noise.detach().float().cpu()
+    info = dict(ref_shape=list(a.shape), ov_shape=list(b.shape))
+    if a.shape[:-1] == b.shape[:-1]:
+        n = min(a.shape[-1], b.shape[-1])
+        info['table_max_abs_diff'] = float((a[..., :n] - b[..., :n]).abs().max()) if n else None
+    if share:
+        ov_flow.decoder.rand_noise = a.clone()
+    info['shared'] = bool(share)
+    return info
+
+
+def offline_decode(host, tokens, spk=None, p_tok=None, p_feat=None, ode_steps=5):
+    """= upstream SI.decode_speech (same calls, same order) but also returns the Flow mel and the HiFT source."""
+    flow, hift = host.speech_decoder
+    with torch.inference_mode():
+        host._set_ode_steps(flow, ode_steps)
+        ratio = int(getattr(flow, 'token_mel_ratio', 2))
+        prompt, feat, emb = host._prep_decode_inputs(spk, p_tok, p_feat, torch.device('cpu'), ratio)
+        tok = torch.as_tensor(tokens, dtype=torch.long).reshape(1, -1)
+        mel = host._flow_infer(flow, tok, torch.tensor([tok.size(1)]), prompt, torch.tensor([prompt.size(1)]),
+                               feat, torch.tensor([feat.size(1)]), emb, streaming=False, finalize=True)
+        wav, source = host._hift_infer(hift, mel, cache_source=None, finalize=True)
+    return wav.reshape(-1).numpy(), mel, source
+
+
+def wav_health(w):
+    """Non-finite / silent check (LIV-010 A: GPU HiFT gave all-zero / NaN wavs that looked like a 'result')."""
+    w = np.asarray(w, np.float64).reshape(-1)
+    fin = np.isfinite(w)
+    v = np.where(fin, w, 0.0)
+    return dict(n=int(w.size), nonfinite=int((~fin).sum()), all_zero=bool(w.size and not np.any(v)),
+                rms=round(float(np.sqrt(np.mean(v * v))) if w.size else 0.0, 5),
+                peak=round(float(np.abs(v).max()) if w.size else 0.0, 4),
+                ok=bool(w.size and fin.all() and np.any(v)))
+
+
+def logmel_l1_db(got, want, sr=SR24, n_fft=1024, hop=256, n_mels=80):
+    """Mean |difference| of 80-bin log-mel power (dB) -- phase-insensitive like LSD, but on the perceptual scale."""
+    import torchaudio
+    g = torch.as_tensor(np.nan_to_num(np.asarray(got, np.float32).reshape(-1)))
+    w = torch.as_tensor(np.asarray(want, np.float32).reshape(-1))
+    n = min(g.numel(), w.numel())
+    if n < n_fft:
+        return None
+    ms = torchaudio.transforms.MelSpectrogram(sr, n_fft=n_fft, hop_length=hop, n_mels=n_mels, power=2.0)
+    a = 10 * torch.log10(ms(g[:n]) + 1e-10)
+    b = 10 * torch.log10(ms(w[:n]) + 1e-10)
+    return round(float((a - b).abs().mean()), 3)
+
+
+def env_corr(got, want, frame=480):
+    """Correlation of the per-frame RMS envelopes (20 ms frames) -- phase-insensitive, the LIV-011 primary check
+    together with LSD / log-mel and the ASR round trip (main session on A's LIV-010 CPU wavs: 0.998-0.999)."""
+    g = np.nan_to_num(np.asarray(got, np.float64).reshape(-1))
+    w = np.asarray(want, np.float64).reshape(-1)
+    n = min(g.size, w.size) // frame * frame
+    if n < 2 * frame:
+        return None
+    eg = np.sqrt((g[:n].reshape(-1, frame) ** 2).mean(1))
+    ew = np.sqrt((w[:n].reshape(-1, frame) ** 2).mean(1))
+    if not eg.std() or not ew.std():
+        return None
+    return round(float(np.corrcoef(eg, ew)[0, 1]), 4)
+
+
+def wav_corr(got, want):
+    g = np.nan_to_num(np.asarray(got, np.float64).reshape(-1))
+    w = np.asarray(want, np.float64).reshape(-1)
+    n = min(g.size, w.size)
+    if n < 2 or not g[:n].std() or not w[:n].std():
+        return None
+    return round(float(np.corrcoef(g[:n], w[:n])[0, 1]), 4)
+
+
+def f0_compare(hift, mel_got, mel_want):
+    """F0 the HiFT would derive from each mel (upstream f0_predictor in float64, finalize) -> voiced decision
+    agreement and pitch error in cents on frames voiced in both.  The NSF source phase is the running sum of F0, so
+    even a few cents of F0 difference de-phases the waveform after a few seconds: sample-wise SNR / correlation of
+    two otherwise equal renderings collapse towards 0 dB / 0 while LSD, log-mel and this F0 check stay tight."""
+    with torch.inference_mode():
+        hift.f0_predictor.to(torch.float64)
+        a = hift.f0_predictor(mel_got.to(torch.float64), finalize=True).reshape(-1).numpy()
+        b = hift.f0_predictor(mel_want.to(torch.float64), finalize=True).reshape(-1).numpy()
+    n = min(a.size, b.size)
+    a, b = a[:n], b[:n]
+    thr = float(getattr(hift.m_source.l_sin_gen, 'voiced_threshold', 0.0))
+    va, vb = a > thr, b > thr
+    both = va & vb & (a > 0) & (b > 0)
+    out = dict(frames=int(n), voiced_agree=round(float((va == vb).mean()), 4) if n else None,
+               voiced_frac_ref=round(float(vb.mean()), 4) if n else None)
+    if both.any():
+        c = 1200 * np.log2(a[both] / b[both])
+        out.update(cents_rmse=round(float(np.sqrt(np.mean(c * c))), 2),
+                   cents_p95=round(float(np.percentile(np.abs(c), 95)), 2))
+    return out
+
+
+def aligned_metrics(got, want, mel_got=None, mel_want=None, hift=None):
+    """Comparison of two renderings that does not depend on the NSF source phase (see f0_compare)."""
+    m = dict(lsd_db=lsd_db(np.nan_to_num(got), want), logmel_l1_db=logmel_l1_db(got, want),
+             env_corr=env_corr(got, want),
+             raw_snr_db=snr_db(np.nan_to_num(got), want), raw_corr=wav_corr(got, want), health=wav_health(got))
+    if mel_got is not None and mel_want is not None and mel_got.shape == mel_want.shape:
+        m['mel'] = {k: (round(v, 6) if isinstance(v, float) else v)
+                    for k, v in mel_metrics(mel_got.numpy(), mel_want.numpy()).items()}
+        if hift is not None:
+            m['f0'] = f0_compare(hift, mel_got, mel_want)
+    return m
+
+
+def item_lang(item_id):
+    """Target language of an item id like zh2en_01 -> 'en' (None when the id has no xx2yy prefix)."""
+    head = str(item_id).split('_')[0]
+    if '2' in head:
+        tgt = head.split('2', 1)[1]
+        if tgt.isalpha():
+            return tgt
+    return None
+
+
 def run_vocode(opt, flow, hift, rows, frontend=None, ov=None):
-    """For every row: OV Flow+HiFT vs torch flow+HiFT (same tokens, same speaker vector / source prompt).
-      offline  = upstream SI.decode_speech (what infer_offline / LIV-002 golden wavs use), ode_steps 5;
-      live     = upstream SlidingSpeechDecoder + BoundedCausalHiFT, 48 tokens per feed (one 1920 ms block).
-    frontend: dict(campplus=callable, prompter=SourcePrompt-like) (OV front-end by default), ov: (OVFlow, OVHiFT).
+    """For every row: OV Flow+HiFT vs torch flow+HiFT (LIV-011).
+    PRIMARY acceptance = phase-insensitive: offline/live lsd_db, logmel_l1_db, env_corr, F0, health, plus the
+    MiniMax ASR round trip of the written wavs (tools/asr_roundtrip.py, main session).  A's LIV-010 CPU wavs: mel
+    LSD 1.1-2.0 dB, envelope corr 0.998-0.999, ASR identical on 5/6 clips although waveform corr was 0.46-0.68.
+    Strict (optional) checks with aligned conditions:
+      * the same speaker vector / source prompt (OV front-end by default) for both sides (always);
+      * opt share_noise=True: the reference's CFM noise table is put into the OV flow (conditions.noise always
+        reports how far the exported rand_noise.npy differs);
+      * the same HiFT host parts (OVHiFT wraps the very torch generator -> identical F0 predictor, sine / noise
+        tables, STFT); the HiFT source of the reference render is reused where a waveform SNR is wanted.
+    Metrics per item (offline = upstream SI.decode_speech path, ode_steps 5; live = SlidingSpeechDecoder +
+    BoundedCausalHiFT, 48 tokens per feed):
+      flow_mel          OV Flow mel vs torch Flow mel (cos / centered cos / L1)             -- Flow error only
+      hift_on_ref_mel   OV HiFT vs torch HiFT on the torch mel + torch source: wav SNR/LSD  -- HiFT error only
+      shared_source     OV HiFT(OV mel, torch source) vs the torch render: wav SNR/LSD      -- Flow+HiFT, no phase drift
+      offline / live    the end-to-end renders: LSD, log-mel L1, F0 (voiced agreement, cents), health; the raw
+                        sample-wise snr_db / raw_corr are kept but are phase-sensitive (see f0_compare) and are NOT
+                        the acceptance metric.
+    opt: ode_steps, save_wav (dir), no_live, share_noise (default False), ov_only (intelligibility path: no torch
+    reference at all, only the OV wavs), asr_manifest (jsonl of the written wavs for tools/asr_roundtrip.py),
+    golden_wav_dir, prompt_sec.
     Writes <save_wav>/<id>_{ref,ov}.wav (offline) and <id>_{ref,ov}_live.wav."""
     Host = decoder_host_cls()
     ov_flow, ov_hift = ov
+    ov_only = bool(opt.get('ov_only'))
     ref_host, ov_host = Host(flow, hift), Host(ov_flow, ov_hift)
     ode = int(opt.get('ode_steps', 5))
     out_dir = opt.get('save_wav')
+    conditions = dict(ode_steps=ode, ov_only=ov_only,
+                      hift_host_shared=getattr(ov_hift, '_hift', None) is hift,
+                      hift_device=getattr(ov_hift, 'device', None), flow_device=getattr(
+                          getattr(ov_flow, 'estimator', None), 'device', None))
+    if flow is not None and not ov_only:
+        conditions['noise'] = share_flow_noise(flow, ov_flow, share=bool(opt.get('share_noise', False)))
+    manifest = []
     res = []
     for r in rows:
         item = dict(id=r['id'], n_tokens=len(r['tokens']), speech_sec=round(len(r['tokens']) / 25.0, 2))
@@ -525,37 +689,93 @@ def run_vocode(opt, flow, hift, rows, frontend=None, ov=None):
                                                      position='head', wav24=w24)
             item.update(prompt_tokens=0 if p_tok is None else int(len(p_tok)), speaker=spk is not None)
         a = time.perf_counter()
-        w_ref = ref_host.decode_speech(r['tokens'], spk_emb=spk, prompt_speech_tokens=p_tok, prompt_feat=p_feat,
-                                       ode_steps=ode).numpy().reshape(-1)
-        t_ref = time.perf_counter() - a
-        a = time.perf_counter()
-        w_ov = ov_host.decode_speech(r['tokens'], spk_emb=spk, prompt_speech_tokens=p_tok, prompt_feat=p_feat,
-                                     ode_steps=ode).numpy().reshape(-1)
+        w_ov, mel_ov, _ = offline_decode(ov_host, r['tokens'], spk, p_tok, p_feat, ode)
         t_ov = time.perf_counter() - a
-        item['offline'] = dict(wav_metrics(w_ov, w_ref), ref_sec=round(t_ref, 2), ov_sec=round(t_ov, 2))
+        if ov_only:
+            item['offline'] = dict(health=wav_health(w_ov), ov_sec=round(t_ov, 2))
+        else:
+            a = time.perf_counter()
+            w_ref, mel_ref, s_ref = offline_decode(ref_host, r['tokens'], spk, p_tok, p_feat, ode)
+            t_ref = time.perf_counter() - a
+            item['offline'] = dict(aligned_metrics(w_ov, w_ref, mel_ov, mel_ref, hift),
+                                   ref_sec=round(t_ref, 2), ov_sec=round(t_ov, 2))
+            with torch.inference_mode():
+                h_ref = ov_hift.decode(x=mel_ref, s=s_ref, finalize=True).reshape(-1).numpy()
+                ss = ov_hift.decode(x=mel_ov, s=s_ref, finalize=True).reshape(-1).numpy()
+            item['hift_on_ref_mel'] = dict(wav_metrics(np.nan_to_num(h_ref), w_ref), health=wav_health(h_ref))
+            item['shared_source'] = dict(wav_metrics(np.nan_to_num(ss), w_ref), health=wav_health(ss))
         if not opt.get('no_live'):
             vref = _voice_ref(spk, p_tok, p_feat) if (spk is not None or p_tok is not None) else None
             if vref is not None and p_tok is not None and len(p_tok) > 50:      # live: 2 s source prompt (tail)
                 vref = _voice_ref(spk, p_tok[-50:], p_feat[:, -100:])
-            l_ref, _, _ = live_decode(ref_host, r['tokens'], vref, ode_steps=ode)
-            l_ov, ts, st = live_decode(ov_host, r['tokens'], vref, ode_steps=ode)
-            item['live'] = dict(wav_metrics(l_ov, l_ref), feed_ms=stats(ts), **st)
+            m_ov = []
+            l_ov, ts, st = live_decode(ov_host, r['tokens'], vref, ode_steps=ode, mel_out=m_ov)
+            if ov_only:
+                item['live'] = dict(health=wav_health(l_ov), feed_ms=stats(ts), **st)
+            else:
+                m_ref = []
+                l_ref, _, _ = live_decode(ref_host, r['tokens'], vref, ode_steps=ode, mel_out=m_ref)
+                cat = lambda ms: torch.cat(ms, -1) if ms else None        # noqa: E731
+                item['live'] = dict(aligned_metrics(l_ov, l_ref, cat(m_ov), cat(m_ref), hift), feed_ms=stats(ts),
+                                    **st)
         if out_dir:
-            save_wav(os.path.join(out_dir, f"{r['id']}_ref.wav"), w_ref)
-            save_wav(os.path.join(out_dir, f"{r['id']}_ov.wav"), w_ov)
+            kinds = [('ov', w_ov)] + ([] if ov_only else [('ref', w_ref)])
             if 'live' in item:
-                save_wav(os.path.join(out_dir, f"{r['id']}_ref_live.wav"), l_ref)
-                save_wav(os.path.join(out_dir, f"{r['id']}_ov_live.wav"), l_ov)
-        if opt.get('golden_wav_dir'):
+                kinds += [('ov_live', l_ov)] + ([] if ov_only else [('ref_live', l_ref)])
+            for kind, w in kinds:
+                path = os.path.join(out_dir, f"{r['id']}_{kind}.wav")
+                save_wav(path, np.nan_to_num(w))
+                manifest.append(dict(id=r['id'], kind=kind, wav=os.path.abspath(path), lang=item_lang(r['id']),
+                                     text=r.get('text'), ok=wav_health(w)['ok']))
+        if opt.get('golden_wav_dir') and not ov_only:
             g = os.path.join(opt['golden_wav_dir'], f"{r['id']}.wav")
             if os.path.isfile(g):
-                item['ref_vs_golden_wav'] = wav_metrics(w_ref, load_wav(g, SR24))
+                gw = load_wav(g, SR24)
+                item['ref_vs_golden_wav'] = dict(wav_metrics(w_ref, gw), lsd_db=lsd_db(w_ref, gw),
+                                                 logmel_l1_db=logmel_l1_db(w_ref, gw))
         print('[vocode]', json.dumps(item))
         res.append(item)
-    off = [x['offline']['snr_db'] for x in res if x['offline']['snr_db'] is not None]
-    summ = dict(items=len(res), offline_snr_min=min(off) if off else None,
-                offline_lsd_max=max((x['offline']['lsd_db'] or 0) for x in res) if res else None)
-    lv = [x['live']['snr_db'] for x in res if 'live' in x and x['live']['snr_db'] is not None]
-    if lv:
-        summ.update(live_snr_min=min(lv), live_lsd_max=max(x['live']['lsd_db'] or 0 for x in res if 'live' in x))
-    return dict(component='vocode', summary=summ, items=res)
+    if opt.get('asr_manifest') and manifest:
+        os.makedirs(os.path.dirname(os.path.abspath(opt['asr_manifest'])), exist_ok=True)
+        with open(opt['asr_manifest'], 'w', encoding='utf-8') as f:
+            for m in manifest:
+                f.write(json.dumps(m, ensure_ascii=False) + '\n')
+    return dict(component='vocode', conditions=conditions, summary=summarize_vocode(res, ov_only), items=res,
+                asr_manifest=opt.get('asr_manifest') if manifest else None)
+
+
+def summarize_vocode(res, ov_only=False):
+    def pick(path, fn):
+        vals = []
+        for x in res:
+            v = x
+            for k in path:
+                v = v.get(k) if isinstance(v, dict) else None
+            if v is not None:
+                vals.append(v)
+        return fn(vals) if vals else None
+    s = dict(items=len(res), ov_wav_bad=sum(1 for x in res for k in ('offline', 'live')
+                                           if k in x and not x[k]['health']['ok']))
+    if ov_only:
+        return s
+    s.update(
+        primary=['offline_lsd_max', 'offline_logmel_l1_db_max', 'offline_env_corr_min', 'offline_f0_voiced_agree_min',
+                 'ov_wav_bad', 'ASR round trip (main session)'],
+        offline_env_corr_min=pick(('offline', 'env_corr'), min),
+        live_env_corr_min=pick(('live', 'env_corr'), min),
+        offline_mel_cos_centered_min=pick(('offline', 'mel', 'cos_centered'), min),
+        offline_f0_voiced_agree_min=pick(('offline', 'f0', 'voiced_agree'), min),
+        offline_f0_cents_rmse_max=pick(('offline', 'f0', 'cents_rmse'), max),
+        offline_lsd_max=pick(('offline', 'lsd_db'), max),
+        offline_logmel_l1_db_max=pick(('offline', 'logmel_l1_db'), max),
+        hift_on_ref_mel_snr_min=pick(('hift_on_ref_mel', 'snr_db'), min),
+        shared_source_snr_min=pick(('shared_source', 'snr_db'), min),
+        shared_source_lsd_max=pick(('shared_source', 'lsd_db'), max),
+        live_mel_cos_centered_min=pick(('live', 'mel', 'cos_centered'), min),
+        live_lsd_max=pick(('live', 'lsd_db'), max),
+        live_logmel_l1_db_max=pick(('live', 'logmel_l1_db'), max),
+        live_f0_voiced_agree_min=pick(('live', 'f0', 'voiced_agree'), min),
+        raw_offline_snr_min=pick(('offline', 'raw_snr_db'), min),
+        raw_live_snr_min=pick(('live', 'raw_snr_db'), min),
+        note='raw_* = sample-wise, phase-sensitive (NSF source phase drift), not an acceptance metric')
+    return s
