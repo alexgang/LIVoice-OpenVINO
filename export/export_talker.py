@@ -130,7 +130,8 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--lens', type=int, nargs='+', default=[1, 16])
     ap.add_argument('--max_len', type=int, default=2048,
-                    help='KV slots; upstream TalkerStreamState default 2048 (live_session); 1024 = LIV-009 option')
+                    help='KV slots; upstream TalkerStreamState default 2048 (live_session); 1024 = LIV-009 option, 512 = LIV-013 '
+                         'option (ring wraps after ~20 s of speech: use the split2 wrap prefill)')
     ap.add_argument('--dyn_len', type=int, default=0,
                     help='also export talker_dyn.xml: one stateful graph with L dynamic in [1, N] (no handoff)')
     ap.add_argument('--bridge_len', type=int, default=16)

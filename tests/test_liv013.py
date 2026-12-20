@@ -244,3 +244,44 @@ def test_prefill_diag_wraps_and_steps(tk_ir, tmp_path):
     assert set(c) == {'split2', 'steps'} and j['wrap_mode'] == 'split2'
     assert max(c['split2']['wrap_pieces'].values()) <= 2 < max(c['steps']['wrap_pieces'].values())
     assert c['split2']['step_p50_mean'] and set(j['step_by_position']) == {'64', '6', '11', '88'}
+
+
+# ------------------------------------------------------------------ (4) HiFT Snake export variants vs torch (CPU)
+@pytest.mark.parametrize('snake', ['orig', 'f32', 'cos'])
+def test_hift_snake_variants_match_torch(snake, tmp_path):
+    import openvino as ov
+    from tiny_cosy import tiny_hift
+    from export.export_hift import export_hift
+    from export.hift_step import HiFTBodyOV
+    h = tiny_hift()
+    d = tmp_path / snake
+    meta = export_hift(h, str(d), 'fp16', buckets=(64,), log=lambda *_: None, snake=snake)
+    n_snake = sum(type(m).__name__ == 'Snake' for m in h.modules())
+    assert meta['snake'] == snake and n_snake > 0
+    assert not hasattr(next(m for m in h.modules() if type(m).__name__ == 'Snake'), '__dict__') or \
+        'forward' not in next(m for m in h.modules() if type(m).__name__ == 'Snake').__dict__   # patch removed
+    xml = (d / 'hift_T64.xml').read_text(encoding='utf-8')
+    n_sin, n_cos = xml.count('type="Sin"'), xml.count('type="Cos"')
+    if snake == 'f32':                                    # every Snake used in forward (unused ones are not traced)
+        assert meta['snake_tagged'] == [n_sin, n_sin] and 0 < n_sin <= n_snake      # dyn + T64 graphs
+        assert xml.count('DisablePrecisionConversion') >= 3 * n_sin       # >= Sin, Power, Add after save
+    if snake == 'cos':
+        assert n_sin == 0 and 0 < n_cos <= n_snake
+    else:
+        assert 0 < n_sin <= n_snake and n_cos == 0
+    body = HiFTBodyOV(h).eval()
+    torch.manual_seed(0)
+    x, s = torch.randn(1, 80, 64) * 1.5 - 5, torch.randn(1, 18, 64 * 120 + 1) * 0.1
+    with torch.no_grad():
+        want = body(x, s).numpy()
+    cm = ov.Core().compile_model(str(d / 'hift_T64.xml'), 'CPU', {'INFERENCE_PRECISION_HINT': 'f32'})
+    got = cm({'x': x.numpy(), 's_stft': s.numpy()})['y']
+    err = np.abs(got - want).max() / (np.abs(want).max() + 1e-9)
+    assert np.isfinite(got).all() and err < 2e-3, err                       # fp16-stored weights
+
+
+def test_hift_snake_f32_needs_fp16(tmp_path):
+    from tiny_cosy import tiny_hift
+    from export.export_hift import export_hift
+    with pytest.raises(ValueError):
+        export_hift(tiny_hift(), str(tmp_path / 'x'), 'int8_asym', buckets=(64,), snake='f32', log=lambda *_: None)
