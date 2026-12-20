@@ -166,7 +166,10 @@ class TalkerWorker(Worker):
     name = 'talker'
 
     def __init__(self, ir, device, cfg, core, lens=None, seed=1, prefill_every=40, cond_len=17, reset_at_wrap=False,
-                 compiled=None):
+                 compiled=None, wrap=None):
+        """wrap (LIV-013): 'split2' (ring-wrap prefill in <= 2 pieces, runtime/ov_talker.py), 'steps' (upstream:
+        room + single steps), 'reset' (reset the graph before a wrapping prefill).  None: 'reset' if reset_at_wrap
+        else 'steps' (pre-LIV-013 behaviour of the constructor; the CLI default is 'split2')."""
         super().__init__()
         from runtime.ov_talker import OVTalkerDecodeGraph, compile_talker
         t0 = time.perf_counter()
@@ -174,10 +177,14 @@ class TalkerWorker(Worker):
         self.compile_sec = round(time.perf_counter() - t0, 2)
         self.prefill_every = int(prefill_every)
         self.cond_len = int(cond_len)
-        self.reset_at_wrap = bool(reset_at_wrap)
+        self.wrap = wrap or ('reset' if reset_at_wrap else 'steps')
+        if self.wrap not in ('split2', 'steps', 'reset'):
+            raise ValueError(f'wrap must be split2 | steps | reset, got {self.wrap}')
+        self.reset_at_wrap = self.wrap == 'reset'
         self.max_len = int(comp['meta']['max_len'])
         self.sos = int(comp['meta']['sos_token'])
-        self.g = OVTalkerDecodeGraph(compiled=comp, ring=True, pin_sos=True, on_nan='raise')
+        self.g = OVTalkerDecodeGraph(compiled=comp, ring=True, pin_sos=True, on_nan='raise',
+                                     wrap_prefill='split2' if self.wrap == 'split2' else 'steps')
         self.emb = np.load(os.path.join(ir, 'speech_embedding.npy')).astype(np.float32)
         self.n_speech = int(comp['meta']['speech_token_size'])
         self.D = int(comp['meta']['hidden_size'])
@@ -213,6 +220,7 @@ class TalkerWorker(Worker):
         d, self.pdiag = self.pdiag, dict(fresh=0, wrap=0, resets=0, pieces_fresh=[], pieces_wrap=[], pos=[])
         mean = lambda v: round(float(np.mean(v)), 2) if v else None     # noqa: E731
         out['_prefill'] = dict(cond_len=self.cond_len, max_len=self.max_len, reset_at_wrap=self.reset_at_wrap,
+                               wrap_mode=self.wrap,
                                fresh=d['fresh'], wrap=d['wrap'], resets=d['resets'],
                                pieces_mean_fresh=mean(d['pieces_fresh']), pieces_mean_wrap=mean(d['pieces_wrap']),
                                pos_min=min(d['pos']) if d['pos'] else None,
