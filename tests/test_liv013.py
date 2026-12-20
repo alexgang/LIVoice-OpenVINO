@@ -122,3 +122,29 @@ def test_talker_worker_wrap_modes(tk_ir):
     assert res['split2']['wrap'] >= 1 and res['split2']['pieces_mean_wrap'] <= 2
     assert res['split2']['wrap_mode'] == 'split2' and res['split2']['resets'] == 0
     assert res['reset']['wrap'] == 0 and res['reset']['resets'] >= 1 and res['reset']['reset_at_wrap'] is True
+
+
+# ------------------------------------------------------------------ isolated IR memory (HiFT / Flow)
+def test_ir_mem_tool_cpu(tmp_path):
+    from tiny_cosy import tiny_flow, tiny_hift
+    from export.export_flow import export_flow
+    from export.export_hift import export_hift
+    from test_thinker_tiny import ROOT_M
+    hd, fd = tmp_path / 'h', tmp_path / 'f'
+    export_hift(tiny_hift(), str(hd), 'fp16', buckets=(64, 128), log=lambda *_: None)
+    export_flow(tiny_flow(), str(fd), 'fp16', buckets=(64, 128), log=lambda *_: None)
+    for comp, d in (('hift', hd), ('flow', fd)):
+        out = tmp_path / f'{comp}.json'
+        r = subprocess.run([sys.executable, 'tools/ir_mem.py', '--component', comp, '--ir_dir', str(d), '--devices',
+                            'CPU', '--bucket', '64', '--warm', '1', '--out', str(out)], cwd=ROOT_M,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, (r.stdout + r.stderr)[-3000:]
+        j = json.loads(out.read_text(encoding='utf-8'))
+        runs = {x['case']: x for x in j['runs']}
+        assert set(runs) == {'single', 'all'} and all(x['ok'] for x in runs.values())
+        for x in runs.values():
+            assert set(x['points']) == {'import', 'plugin', 'read', 'compile', 'infer'} and x['infer_ms']
+            assert x['torch_loaded'] is False                                    # OV only, no torch reference
+            assert x['points']['compile']['rss_mb'] >= x['points']['import']['rss_mb'] - 50
+        assert len(runs['all']['items']) == (2 if comp == 'hift' else 3)          # flow: 2 dit buckets + flow_pre
+        assert runs['single']['items'] == ([f'hift_T64'] if comp == 'hift' else ['flow_dit_T64'])
