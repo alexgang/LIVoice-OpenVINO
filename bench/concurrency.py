@@ -114,10 +114,15 @@ class Worker:
     period = 0.0            # s between call starts (0 = back to back)
     offset = 0.0            # s before the first call (stagger)
     yield_s = 0.0           # s of sleep after every call
+    keepalive = None        # optional GPUKeepAlive (LIV-017: idle-only pings during pacing waits)
+    record_trace = False    # LIV-017: per-call/per-WRITE trace
 
     def __init__(self):
         self.samples = {}
         self.pace = dict(calls=0, misses=0, late=[], wall=0.0)
+        self._last_end = None
+        self._last_gap_s = None
+        self.trace = []
 
     def add(self, key, dt):
         self.samples.setdefault(key, []).append(dt)
@@ -127,11 +132,22 @@ class Worker:
 
     def run(self, stop):
         t_start = time.perf_counter()
-        if self.offset and stop.wait(self.offset):
-            return
+        if self.offset:
+            stopped = (self.keepalive.sleep(self.offset, stop)
+                       if self.keepalive is not None else stop.wait(self.offset))
+            if stopped:
+                return
         nxt = time.perf_counter()
         while not stop.is_set():
+            t_before = time.perf_counter()
+            if self._last_end is not None:
+                gap = t_before - self._last_end
+                self._last_gap_s = gap
+                self.add('idle_gap_ms', gap)
+            else:
+                self._last_gap_s = None
             self.one()
+            self._last_end = time.perf_counter()
             self.pace['calls'] += 1
             if self.yield_s and stop.wait(self.yield_s):
                 break
@@ -142,19 +158,27 @@ class Worker:
                     self.pace['misses'] += 1
                     self.pace['late'].append(now - nxt)
                     nxt = now
-                elif stop.wait(nxt - now):
+                elif (self.keepalive.sleep_until(nxt, stop)
+                      if self.keepalive is not None else stop.wait(nxt - now)):
                     break
         self.pace['wall'] += time.perf_counter() - t_start
 
     def take(self):
         s, self.samples = self.samples, {}
         p, self.pace = self.pace, dict(calls=0, misses=0, late=[], wall=0.0)
+        self._last_end = None
+        self._last_gap_s = None
         out = {k: stats(v) for k, v in s.items()}
         out['_pace'] = dict(period_ms=round(self.period * 1000, 2), yield_ms=round(self.yield_s * 1000, 2),
                             calls=p['calls'], misses=p['misses'],
                             miss_rate=round(p['misses'] / p['calls'], 4) if p['calls'] else None,
                             rate_hz=round(p['calls'] / p['wall'], 3) if p['wall'] else None,
                             late_ms=stats(p['late']))
+        if self.keepalive is not None:
+            out['_keepalive'] = self.keepalive.take_stats()
+        if self.record_trace:
+            out['_trace'] = self.trace
+            self.trace = []
         return out
 
 
@@ -442,6 +466,12 @@ class SpeechChainWorker(Worker):
             w0 = self.ah.stats['wait_sec']
         else:
             h0 = len(self.samples.get('hift_ms', []))
+        if self.record_trace:
+            p0 = len(self.samples.get('prefill_ms', []))
+            s0 = len(self.samples.get('step_ms', []))
+            f0 = len(self.samples.get('flow_ms', []))
+            pos0 = int(self.tk.g.pos)
+            w_idx = self.chain['writes']
         self.tk.cond_prefill()
         for k in ('prefill_ms', 'prefill_fresh_ms', 'prefill_wrap_ms', 'reset_ms',
                   'prefill_mask_ms', 'prefill_in_ms', 'prefill_infer_ms', 'prefill_out_ms'):  # move into this worker
@@ -455,6 +485,20 @@ class SpeechChainWorker(Worker):
         self.chain['blocks'] += self.dec.blocks - b0
         dt = time.perf_counter() - t0
         self.add('write_ms', dt)
+        if self.record_trace:
+            pf = self.samples.get('prefill_ms', [])[p0:]
+            st = self.samples.get('step_ms', [])[s0:]
+            fl = self.samples.get('flow_ms', [])[f0:]
+            self.trace.append(dict(
+                w=w_idx,
+                pos=pos0,
+                gap_ms=round(self._last_gap_s * 1000, 1) if self._last_gap_s is not None else None,
+                prefill_ms=round(sum(pf) * 1000, 2) if pf else None,
+                step_p50_ms=round(float(np.median(st)) * 1000, 2) if st else None,
+                step_max_ms=round(max(st) * 1000, 2) if st else None,
+                flow_ms=round(sum(fl) * 1000, 2) if fl else None,
+                write_ms=round(dt * 1000, 2),
+            ))
         if self.ah is not None:
             self.add('hift_wait_ms', self.ah.stats['wait_sec'] - w0)    # producer blocked on a full HiFT queue
         else:                                                            # serial: audio is complete at WRITE end
@@ -623,6 +667,13 @@ def main():
                     help='CPU core list/ranges for AsyncHiFT worker thread (e.g. 8-15 or 0,2,4)')
     ap.add_argument('--torch_threads', type=int, default=None,
                     help='set torch.set_num_threads(N) before compiling/running')
+    # LIV-017
+    ap.add_argument('--gpu_keepalive_ms', type=float, default=0.0,
+                    help='LIV-017: idle-only GPU keepalive ping interval ms during pacing waits; 0 = off')
+    ap.add_argument('--gpu_keepalive_dim', type=int, default=512,
+                    help='LIV-017: square matmul dim for GPU keepalive op')
+    ap.add_argument('--trace', action='store_true',
+                    help='LIV-017: record per-WRITE trace (gap_ms, prefill_ms, step_p50/max, flow_ms, write_ms)')
     a = ap.parse_args()
     if a.torch_threads is not None:
         torch.set_num_threads(int(a.torch_threads))
@@ -736,6 +787,22 @@ def main():
                 w.offset = a.chunk_ms / 1000 * chunk_rate.index(w) / len(chunk_rate)
         if a.gpu_yield_ms and w.device.startswith('GPU'):
             w.yield_s = a.gpu_yield_ms / 1000
+    if a.gpu_keepalive_ms and a.gpu_keepalive_ms > 0:
+        ka_target = (next((w for w in workers if w.name == 'speech'), None) if a.chain
+                     else next((w for w in workers if w.name == 'talker' and w.device.startswith('GPU')), None))
+        if ka_target is None:
+            ka_target = next((w for w in workers if w.device.startswith('GPU')), None)
+        if ka_target is not None:
+            from runtime.gpu_keepalive import GPUKeepAlive
+            ka = GPUKeepAlive(device=ka_target.device, core=core, interval_ms=a.gpu_keepalive_ms,
+                              dim=a.gpu_keepalive_dim)
+            ka_target.keepalive = ka
+            res['gpu_keepalive'] = dict(worker=ka_target.name, device=ka_target.device,
+                                        interval_ms=a.gpu_keepalive_ms, dim=a.gpu_keepalive_dim,
+                                        compile_sec=ka.compile_sec)
+    if a.trace:
+        for w in workers:
+            w.record_trace = True
     res['compile_sec'] = {w.name: w.compile_sec for w in workers}
     res['devices_used'] = {w.name: w.device for w in workers}
     res['pacing'] = {w.name: dict(period_ms=round(w.period * 1000, 2), offset_ms=round(w.offset * 1000, 1),
@@ -780,6 +847,18 @@ def main():
                     pass
             hprops[str(bk)] = d
         res['hift_compiled_properties'] = hprops
+    enc_w = next((w for w in workers if w.name == 'encoder'), None)
+    if enc_w is not None:
+        props_keys = ('INFERENCE_NUM_THREADS', 'SCHEDULING_CORE_TYPE', 'NUM_STREAMS',
+                      'PERFORMANCE_HINT', 'EXECUTION_DEVICES')
+        eprops = {}
+        cm = enc_w.enc.compiled['model']
+        for pk in props_keys:
+            try:
+                eprops[pk] = str(cm.get_property(pk))
+            except Exception:                            # noqa: BLE001
+                pass
+        res['encoder_compiled_properties'] = eprops
     watch.begin('timed')
     solo = {}
     for w in workers:

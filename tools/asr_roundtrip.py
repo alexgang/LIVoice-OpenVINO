@@ -16,6 +16,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 
@@ -32,7 +34,7 @@ def edit_distance(a, b):
 
 def units(text, lang):
     t = re.sub(r"[^\w\s']", ' ', (text or '').lower())
-    if lang == 'zh':
+    if lang in ('zh', 'ja'):
         return [c for c in t if not c.isspace()]
     return t.split()
 
@@ -75,6 +77,42 @@ def transcribe(wav, lang, cfg, timeout=300, tries=4):
     raise RuntimeError(f'ASR failed for {wav}: {last}')
 
 
+def transcribe_mmx(wav, lang=None, timeout=300, tries=3):
+    """Run MiniMax cloud ASR via local mmx-cli (supports OAuth config without api_key)."""
+    exe = shutil.which('mmx') or 'mmx'
+    cmd = [exe, 'speech', 'transcribe', '--file', str(wav), '--response-format', 'json', '--output', 'json']
+    if lang:
+        cmd.extend(['--language', str(lang)])
+    last = None
+    for k in range(tries):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', timeout=timeout)
+            if proc.returncode == 0:
+                out = (proc.stdout or '').strip()
+                try:
+                    j = json.loads(out)
+                    if isinstance(j, dict):
+                        if 'text' in j and isinstance(j['text'], str):
+                            return j['text']
+                        data = j.get('data')
+                        if isinstance(data, dict) and isinstance(data.get('text'), str):
+                            return data['text']
+                        if isinstance(j.get('result'), dict) and isinstance(j['result'].get('text'), str):
+                            return j['result']['text']
+                    last = f'unexpected json keys: {list(j.keys()) if isinstance(j, dict) else type(j).__name__}'
+                except json.JSONDecodeError:
+                    if out:
+                        return out
+                    last = 'empty stdout'
+            else:
+                last = f'rc={proc.returncode} stderr={(proc.stderr or "")[:200]}'
+        except Exception as e:                               # noqa: BLE001
+            last = repr(e)
+        if k + 1 < tries:
+            time.sleep(5 * (k + 1))
+    raise RuntimeError(f'mmx ASR failed for {wav}: {last}')
+
+
 def score(rows, texts):
     """rows: manifest rows; texts: {(id, kind): transcript}.  -> per id error rates vs the reference render."""
     out = {}
@@ -98,6 +136,8 @@ def main(argv=None):
     ap.add_argument('--out', required=True)
     ap.add_argument('--kinds', nargs='*', default=None, help='subset of ov ref ov_live ref_live')
     ap.add_argument('--config', default=None, help='default ~/.mmx/config.json')
+    ap.add_argument('--backend', default='auto', choices=['auto', 'http', 'mmx'],
+                    help='auto: legacy http if api_key present else mmx-cli OAuth (LIV-017)')
     ap.add_argument('--dry_run', action='store_true')
     a = ap.parse_args(argv)
     rows = [json.loads(x) for x in open(a.manifest, encoding='utf-8') if x.strip()]
@@ -108,7 +148,16 @@ def main(argv=None):
     if a.dry_run:
         res = dict(dry_run=True, n=len(plan), plan=plan)
     else:
-        cfg = load_cfg(a.config)
+        cfg = None
+        backend = a.backend
+        if backend == 'auto':
+            try:
+                cfg = load_cfg(a.config)
+            except Exception:                                # noqa: BLE001
+                cfg = {}
+            backend = 'http' if cfg.get('api_key') else 'mmx'
+        elif backend == 'http':
+            cfg = load_cfg(a.config)
         os.makedirs(cache, exist_ok=True)
         texts = {}
         for r in rows:
@@ -120,12 +169,15 @@ def main(argv=None):
             if not r.get('ok', True):                       # silent / NaN render: nothing to transcribe
                 texts[(r['id'], r['kind'])] = ''
                 continue
-            t = transcribe(r['wav'], r.get('lang'), cfg)
+            if backend == 'mmx':
+                t = transcribe_mmx(r['wav'], r.get('lang'))
+            else:
+                t = transcribe(r['wav'], r.get('lang'), cfg)
             with open(cp, 'w', encoding='utf-8') as f:
                 json.dump(dict(text=t), f, ensure_ascii=False)
             texts[(r['id'], r['kind'])] = t
             print(r['id'], r['kind'], len(t), 'chars', flush=True)
-        res = dict(dry_run=False, n=len(rows), scores=score(rows, texts), cache=cache)
+        res = dict(dry_run=False, backend=backend, n=len(rows), scores=score(rows, texts), cache=cache)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8') as f:
         json.dump(res, f, indent=1, ensure_ascii=False)

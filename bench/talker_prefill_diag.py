@@ -36,7 +36,7 @@ for _p in (ROOT, UPSTREAM):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from runtime.devices import compile_config, device_names  # noqa: E402
+from runtime.devices import compile_config, device_names, parse_kv  # noqa: E402
 
 
 def stats(ts):
@@ -95,7 +95,7 @@ def _goto(d, p):
 
 
 def run(ir, comp, cond_len=17, positions=None, gaps_ms=(0, 40, 200), reps=5, gap_steps=12, wrap='steps',
-        step_positions=None, step_n=8):
+        step_positions=None, step_n=8, keepalive=None):
     d = Diag(ir, comp, wrap=wrap)
     M = d.M
     positions = positions or [1, min(256, M // 4), M // 2, M - 124, M - cond_len - 7, M - cond_len,
@@ -122,10 +122,15 @@ def run(ir, comp, cond_len=17, positions=None, gaps_ms=(0, 40, 200), reps=5, gap
             for _ in range(gap_steps):
                 st.append(d.step())
                 if gap:
-                    time.sleep(gap / 1000)
+                    if keepalive is not None:
+                        keepalive.sleep(gap / 1000.0)
+                    else:
+                        time.sleep(gap / 1000.0)
             pf.append(d.prefill(cond_len)[0])
         res['by_gap'][str(gap)] = dict(step_ms=stats(st), prefill_fresh_ms=stats(pf))
         print('[gap]', gap, json.dumps(res['by_gap'][str(gap)]), flush=True)
+    if keepalive is not None:
+        res['keepalive'] = keepalive.take_stats()
     for p in (step_positions or [64, M // 2, M - 1, M + 76]):
         ts = []
         for _ in range(max(1, reps // 2)):
@@ -163,6 +168,11 @@ def main(argv=None):
     ap.add_argument('--wraps', nargs='+', default=['split2', 'steps'], choices=['split2', 'steps'],
                     help='ring-wrap prefill policies to measure (LIV-013)')
     ap.add_argument('--step_positions', type=int, nargs='*', default=None)
+    ap.add_argument('--keepalive_ms', type=float, default=0.0,
+                    help='LIV-017: idle-only GPU keepalive ping interval ms during gap sleep; 0 = off')
+    ap.add_argument('--keepalive_dim', type=int, default=512,
+                    help='LIV-017: square matmul dim for GPU keepalive op')
+    ap.add_argument('--config', nargs='*', default=None, help='extra compile config KEY=VALUE')
     ap.add_argument('--no_turbo', action='store_true')
     ap.add_argument('--timing_valid', default='unknown')
     ap.add_argument('--out', required=True)
@@ -171,15 +181,22 @@ def main(argv=None):
     from runtime.ov_talker import compile_talker
     core = ov.Core()
     cfg, _ = compile_config(core, a.device, turbo=not a.no_turbo)
+    cfg.update(parse_kv(a.config))
     lens = [x if x == 'dyn' else int(x) for x in a.lens]
     t0 = time.perf_counter()
     comp = compile_talker(a.ir_dir, a.device, lens=lens, config=cfg, core=core)
     out = dict(ov=ov.__version__, devices=device_names(core), args=vars(a), timing_valid=a.timing_valid,
+               compile_config={k: str(v) for k, v in cfg.items()},
                compile_sec=round(time.perf_counter() - t0, 2))
+    ka = None
+    if a.keepalive_ms and a.keepalive_ms > 0:
+        from runtime.gpu_keepalive import GPUKeepAlive
+        ka = GPUKeepAlive(device=a.device, core=core, interval_ms=a.keepalive_ms, dim=a.keepalive_dim)
+        out['keepalive_compile_sec'] = ka.compile_sec
     out['modes'], out['compare'] = {}, {}
     for w in a.wraps:
         r = run(a.ir_dir, comp, a.cond_len, a.positions, a.gaps_ms, a.reps, a.gap_steps, wrap=w,
-                step_positions=a.step_positions)
+                step_positions=a.step_positions, keepalive=ka)
         out['modes'][w] = r
         wr = {p: v for p, v in r['by_position'].items() if v['wraps']}
         out['compare'][w] = dict(max_len=r['max_len'], fresh_p50_mean=r['fresh_vs_wrap']['fresh_p50_mean'],
