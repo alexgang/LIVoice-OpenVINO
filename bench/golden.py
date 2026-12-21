@@ -278,7 +278,7 @@ def main():
                 merged[name][json.dumps(s, sort_keys=True)] = s
     with open(os.path.join(a.out, 'shapes.json'), 'w', encoding='utf-8') as f:
         json.dump({k: list(v.values()) for k, v in merged.items()}, f, indent=1)
-    prof = dict(items=state.get('items', []), n1_per_step=_n1_stats(state.get('items', [])))
+    prof = dict(chunk_ms=int(a.chunk_ms), items=state.get('items', []), n1_per_step=_n1_stats(state.get('items', [])))
     with open(os.path.join(a.out, 'g1_profile.json'), 'w', encoding='utf-8') as f:
         json.dump(prof, f, indent=1)
     print('[golden] n1 per step:', json.dumps(prof['n1_per_step']))

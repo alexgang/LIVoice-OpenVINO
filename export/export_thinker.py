@@ -140,12 +140,12 @@ def export_thinker(text_model, lm_head, out_dir, lens=(1, 10), max_len=2048, sta
     return meta
 
 
-def _compress(ov_model, mode):
+def _compress(ov_model, mode, group_size=-1):
     import nncf
     from export.quantize import _mode
     kw = dict(mode=_mode(mode))
     if mode.startswith('int4'):
-        kw.update(group_size=-1, ratio=1.0)
+        kw.update(group_size=int(group_size), ratio=1.0)
     return nncf.compress_weights(ov_model, **kw)
 
 
