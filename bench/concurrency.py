@@ -192,7 +192,7 @@ class TalkerWorker(Worker):
     name = 'talker'
 
     def __init__(self, ir, device, cfg, core, lens=None, seed=1, prefill_every=40, cond_len=17, reset_at_wrap=False,
-                 compiled=None, wrap=None):
+                 compiled=None, wrap=None, profile_prefill=False):
         """wrap (LIV-013): 'split2' (ring-wrap prefill in <= 2 pieces, runtime/ov_talker.py), 'steps' (upstream:
         room + single steps), 'reset' (reset the graph before a wrapping prefill).  None: 'reset' if reset_at_wrap
         else 'steps' (pre-LIV-013 behaviour of the constructor; the CLI default is 'split2')."""
@@ -210,7 +210,8 @@ class TalkerWorker(Worker):
         self.max_len = int(comp['meta']['max_len'])
         self.sos = int(comp['meta']['sos_token'])
         self.g = OVTalkerDecodeGraph(compiled=comp, ring=True, pin_sos=True, on_nan='raise',
-                                     wrap_prefill='split2' if self.wrap == 'split2' else 'steps')
+                                     wrap_prefill='split2' if self.wrap == 'split2' else 'steps',
+                                     profile=profile_prefill)
         self.emb = np.load(os.path.join(ir, 'speech_embedding.npy')).astype(np.float32)
         self.n_speech = int(comp['meta']['speech_token_size'])
         self.D = int(comp['meta']['hidden_size'])
@@ -232,12 +233,19 @@ class TalkerWorker(Worker):
             wrap = False
         x = torch.from_numpy(self.rng.standard_normal((1, n, self.D)).astype(np.float32))
         k0 = sum(self.g.stats['steps'].values())
+        p0 = dict(self.g.stats['profile']) if getattr(self.g, 'profile', False) else None
         self.pdiag['pos'].append(int(self.g.pos))
         a = time.perf_counter()
         self.g.prefill(x)
         dt = time.perf_counter() - a
         self.add('prefill_ms', dt)
         self.add('prefill_wrap_ms' if wrap else 'prefill_fresh_ms', dt)
+        if p0 is not None:
+            p1 = self.g.stats['profile']
+            self.add('prefill_mask_ms', (p1['hide_sec'] - p0['hide_sec']) + (p1['feeds_sec'] - p0['feeds_sec']))
+            self.add('prefill_in_ms', p1['set_sec'] - p0['set_sec'])
+            self.add('prefill_infer_ms', p1['infer_sec'] - p0['infer_sec'])
+            self.add('prefill_out_ms', p1['out_sec'] - p0['out_sec'])
         self.pdiag['wrap' if wrap else 'fresh'] += 1
         self.pdiag['pieces_wrap' if wrap else 'pieces_fresh'].append(sum(self.g.stats['steps'].values()) - k0)
 
@@ -270,9 +278,11 @@ class TalkerWorker(Worker):
 class FlowWorker(Worker):
     name = 'flow'
 
-    def __init__(self, ir, device, cfg, core, seed=2, buckets=None, precision=None, lazy=False, new_tokens=48):
+    def __init__(self, ir, device, cfg, core, seed=2, buckets=None, precision=None, lazy=False, new_tokens=48,
+                 flow_context_sec=None):
         super().__init__()
         self.new_tokens = int(new_tokens)
+        self.context_tokens = max(1, int(round(float(flow_context_sec) * 25))) if flow_context_sec is not None else 250
         from model.model_si import SI
         from runtime.ov_flow import OVFlow
         t0 = time.perf_counter()
@@ -287,7 +297,7 @@ class FlowWorker(Worker):
         self.emb = torch.from_numpy(self.rng.standard_normal((1, m['spk_embed_dim'])).astype(np.float32))
 
     def one(self):
-        n = 250 + self.new_tokens + 3
+        n = self.context_tokens + self.new_tokens + 3
         tok = torch.from_numpy(self.rng.integers(0, self.vocab, (1, n)).astype(np.int64))
         pt = torch.from_numpy(self.rng.integers(0, self.vocab, (1, 50)).astype(np.int64))
         a = time.perf_counter()
@@ -343,10 +353,13 @@ class SpeechChainWorker(Worker):
     name = 'speech'
 
     def __init__(self, talker, flow, ov_hift, write_tokens=48, prompt_tokens=50, ode_steps=5, context_sec=10.,
-                 anchor_sec=0., seed=5, hift_async=False, max_pending=4, pcm_sink=None):
+                 anchor_sec=0., seed=5, hift_async=False, max_pending=4, pcm_sink=None,
+                 flow_context_sec=None, hift_affinity=None):
         """hift_async (LIV-013): the decoder's HiFT calls go to runtime.async_hift.AsyncHiFT (own thread, same call
         order / arguments -> identical audio), overlapping the next WRITE's Talker / Flow.  pcm_sink: list that
-        receives every emitted pcm block in order (tests)."""
+        receives every emitted pcm block in order (tests).
+        flow_context_sec (LIV-015): overrides only dec.capacity (= round(flow_context_sec * 25)), leaving HiFT at
+        context_sec.  hift_affinity (LIV-015): CPU core list/ranges for AsyncHiFT worker thread."""
         super().__init__()
         import functools
         from inference.acoustic_window import SlidingSpeechDecoder, VoiceReference
@@ -363,6 +376,9 @@ class SpeechChainWorker(Worker):
                                   torch.from_numpy(smooth_mel(2 * prompt_tokens, self.rng).T[None].copy()))
         self.host = decoder_host_cls()(flow, ov_hift)
         self.dec = SlidingSpeechDecoder(self.host, context_sec=context_sec, ode_steps=ode_steps, anchor_sec=anchor_sec)
+        self.flow_context_sec = flow_context_sec
+        if flow_context_sec is not None:
+            self.dec.capacity = max(1, int(round(float(flow_context_sec) * 25)))
         self.chain = dict(writes=0, blocks=0, samples=0)
         inf0 = flow.inference
 
@@ -385,11 +401,13 @@ class SpeechChainWorker(Worker):
         self.dec.hift.feed = timed_feed
         self.pcm_sink = pcm_sink
         self.hift_async = bool(hift_async)
+        self.hift_affinity = hift_affinity
         self.ah = None
         self._hift_busy = {}
         if self.hift_async:
             from runtime.async_hift import AsyncHiFT
-            self.ah = AsyncHiFT(self.dec.hift, emit=self._emit, max_pending=max_pending, on_done=self._done)
+            self.ah = AsyncHiFT(self.dec.hift, emit=self._emit, max_pending=max_pending, on_done=self._done,
+                                affinity=hift_affinity)
             self.dec.hift = self.ah
 
     def _done(self, tag, t_sub, t_start, t_end, n, tail):
@@ -425,7 +443,8 @@ class SpeechChainWorker(Worker):
         else:
             h0 = len(self.samples.get('hift_ms', []))
         self.tk.cond_prefill()
-        for k in ('prefill_ms', 'prefill_fresh_ms', 'prefill_wrap_ms', 'reset_ms'):     # move into this worker
+        for k in ('prefill_ms', 'prefill_fresh_ms', 'prefill_wrap_ms', 'reset_ms',
+                  'prefill_mask_ms', 'prefill_in_ms', 'prefill_infer_ms', 'prefill_out_ms'):  # move into this worker
             v = self.tk.samples.pop(k, [])
             if v:
                 self.samples.setdefault(k, []).extend(v)
@@ -456,13 +475,16 @@ class SpeechChainWorker(Worker):
         out['_chain'] = dict(writes=c['writes'], write_tokens=self.write_tokens, flow_hift_blocks=c['blocks'],
                              audio_sec=round(audio, 2), hift_device=self.hift.device,
                              flow_device=self.flow.estimator.device, hift_async=self.hift_async,
+                             flow_capacity=int(self.dec.capacity), flow_context_sec=self.flow_context_sec,
                              wall_sec=round(wall, 2),
                              audio_x_realtime=round(audio / wall, 3) if wall else None,
                              writes_per_sec=round(c['writes'] / wall, 3) if wall else None)
         if self.ah is not None:
             st = self.ah.stats
             out['_chain'].update(hift_blocks=st['blocks'], hift_max_queue=st['max_queue'],
-                                 hift_max_pending=self.ah.q.maxsize)
+                                 hift_max_pending=self.ah.q.maxsize,
+                                 hift_affinity=self.hift_affinity,
+                                 hift_affinity_applied=self.ah.affinity_applied)
             self.ah.stats = dict(blocks=0, wait_sec=0.0, max_queue=0)
         return out
 
@@ -592,7 +614,18 @@ def main():
     ap.add_argument('--allow_chunk_mismatch', action='store_true',
                     help='run although the encoder IR chunk differs from --chunk_ms (pacing tests only)')
     ap.add_argument('--mem_period', type=float, default=0.2, help='system available-memory sampling period (s)')
+    ap.add_argument('--flow_context_sec', type=float, default=None,
+                    help='Flow left context sec (overrides SlidingSpeechDecoder.capacity only; ~7.9 fits T600 at 1920, '
+                         '~7.4 at 2560)')
+    ap.add_argument('--profile_prefill', action='store_true',
+                    help='break down Talker cond prefill into mask/in/infer/out ms')
+    ap.add_argument('--hift_affinity', default=None,
+                    help='CPU core list/ranges for AsyncHiFT worker thread (e.g. 8-15 or 0,2,4)')
+    ap.add_argument('--torch_threads', type=int, default=None,
+                    help='set torch.set_num_threads(N) before compiling/running')
     a = ap.parse_args()
+    if a.torch_threads is not None:
+        torch.set_num_threads(int(a.torch_threads))
     if a.write_tokens is None:
         a.write_tokens = int(round(a.chunk_ms / 40.0))
     a.thinker_L = int(round(a.chunk_ms / 80.0)) + 2 if str(a.thinker_L).lower() == 'auto' else int(a.thinker_L)
@@ -609,6 +642,7 @@ def main():
     watch = MemWatch(period=a.mem_period).start('run')
     core = ov.Core()
     res = dict(ov=ov.__version__, devices=device_names(core), args=vars(a), timing_valid=a.timing_valid,
+               torch_threads=int(torch.get_num_threads()),
                mode=('chain_' if a.chain else '') + ('paced' if a.paced else (
                    'talker_paced' if a.talker_period_ms else 'full_speed')))
     res['priority'], res['compile_configs'] = {}, {}
@@ -653,14 +687,15 @@ def main():
         from runtime.ov_hift import OVHiFT
         lens = [x if x == 'dyn' else int(x) for x in a.talker_lens] if a.talker_lens else None
         tk = TalkerWorker(a.talker_ir, a.talker_device, cfg(a.talker_device, 'talker'), core, lens,
-                          cond_len=a.talker_cond_len, wrap=a.talker_wrap)
+                          cond_len=a.talker_cond_len, wrap=a.talker_wrap, profile_prefill=a.profile_prefill)
         t0 = time.perf_counter()
         fl = OVFlow(a.flow_ir, a.flow_device, config=cfg(a.flow_device, 'flow'), core=core, buckets=fb, lazy=flazy)
         oh = OVHiFT(a.hift_ir, hift, a.hift_device, config=cfg(a.hift_device, 'hift'), core=core,
                     buckets=hb, lazy=hlazy)
         res['chain_decoder_compile_sec'] = round(time.perf_counter() - t0, 2)
         workers.append(SpeechChainWorker(tk, fl, oh, write_tokens=a.write_tokens, hift_async=a.hift_async,
-                                         max_pending=a.hift_max_pending))
+                                         max_pending=a.hift_max_pending, flow_context_sec=a.flow_context_sec,
+                                         hift_affinity=a.hift_affinity))
         workers[-1].device = a.talker_device
         res['talker_max_len'] = tk.max_len
         res['chain_devices'] = dict(talker=a.talker_device, flow=a.flow_device, hift=a.hift_device)
@@ -669,12 +704,13 @@ def main():
             lens = [x if x == 'dyn' else int(x) for x in a.talker_lens] if a.talker_lens else None
             workers.append(TalkerWorker(a.talker_ir, a.talker_device, cfg(a.talker_device, 'talker'), core, lens,
                                         prefill_every=a.talker_prefill_every, cond_len=a.talker_cond_len,
-                                        wrap=a.talker_wrap))
+                                        wrap=a.talker_wrap, profile_prefill=a.profile_prefill))
             workers[-1].device = a.talker_device
             res['talker_max_len'] = workers[-1].max_len
         if a.flow_ir:
             workers.append(FlowWorker(a.flow_ir, a.flow_device, cfg(a.flow_device, 'flow'), core,
-                                      buckets=fb, lazy=flazy, new_tokens=a.write_tokens))
+                                      buckets=fb, lazy=flazy, new_tokens=a.write_tokens,
+                                      flow_context_sec=a.flow_context_sec))
             workers[-1].device = a.flow_device
         if a.hift_ir:
             workers.append(HiftWorker(a.hift_ir, a.hift_device, cfg(a.hift_device, 'hift'), core, hift,
@@ -731,6 +767,19 @@ def main():
     run_phase(workers, a.warmup)                        # warm every graph / bucket once, discarded
     before = snap()
     res['buckets_after_warmup'] = before
+    if 'hift' in decoders:
+        props_keys = ('INFERENCE_NUM_THREADS', 'SCHEDULING_CORE_TYPE', 'NUM_STREAMS',
+                      'PERFORMANCE_HINT', 'INFERENCE_PRECISION_HINT', 'EXECUTION_DEVICES')
+        hprops = {}
+        for bk, cm in decoders['hift'].compiled.items():
+            d = {}
+            for pk in props_keys:
+                try:
+                    d[pk] = str(cm.get_property(pk))
+                except Exception:                        # noqa: BLE001
+                    pass
+            hprops[str(bk)] = d
+        res['hift_compiled_properties'] = hprops
     watch.begin('timed')
     solo = {}
     for w in workers:

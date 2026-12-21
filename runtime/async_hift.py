@@ -26,13 +26,85 @@ Latency: a WRITE's audio is complete when its last (flush_tail) block leaves the
 call after the serial path would have finished it, while the Talker / Flow continue with the next WRITE.
 `on_done(tag, t_submit, t_start, t_end, n_samples, tail)` (optional) is called from the worker after each block.
 """
+import os
 import queue
+import sys
 import threading
 import time
 
 
+def parse_affinity(spec):
+    """Parse CPU affinity spec ('0,2,4-7', [0, 1], or int bitmask) -> (bitmask, core_set_or_None).
+
+    Returns None when spec is None or empty. Raises ValueError on negative/invalid core indices.
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, bool):
+        raise ValueError(f'invalid affinity spec: {spec!r}')
+    if isinstance(spec, int):
+        if spec <= 0:
+            raise ValueError(f'affinity mask must be positive, got {spec}')
+        return int(spec)
+    cores = set()
+    if isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            return None
+        for part in s.replace(' ', ',').split(','):
+            part = part.strip()
+            if not part:
+                continue
+            if '-' in part:
+                a, b = part.split('-', 1)
+                lo, hi = int(a.strip()), int(b.strip())
+                if lo < 0 or hi < lo:
+                    raise ValueError(f'invalid core range {part!r}')
+                cores.update(range(lo, hi + 1))
+            else:
+                c = int(part)
+                if c < 0:
+                    raise ValueError(f'invalid core index {c}')
+                cores.add(c)
+    else:
+        for item in spec:
+            c = int(item)
+            if c < 0:
+                raise ValueError(f'invalid core index {c}')
+            cores.add(c)
+    if not cores:
+        return None
+    mask = 0
+    for c in cores:
+        mask |= (1 << c)
+    return mask
+
+
+def _apply_thread_affinity(mask):
+    if mask is None:
+        return None
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentThread.restype = ctypes.c_void_p
+            k32.SetThreadAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            k32.SetThreadAffinityMask.restype = ctypes.c_size_t
+            return bool(k32.SetThreadAffinityMask(k32.GetCurrentThread(), int(mask)))
+        except Exception:                                   # noqa: BLE001
+            return False
+    if hasattr(os, 'sched_setaffinity'):
+        try:
+            cores = {i for i in range(mask.bit_length()) if mask & (1 << i)}
+            os.sched_setaffinity(0, cores)
+            return True
+        except Exception:                                   # noqa: BLE001
+            return False
+    return False
+
+
 class AsyncHiFT:
-    def __init__(self, inner, emit=None, max_pending=4, on_done=None, name='hift-async'):
+    def __init__(self, inner, emit=None, max_pending=4, on_done=None, name='hift-async', affinity=None):
         self.inner = inner
         self.emit = emit
         self.on_done = on_done
@@ -40,6 +112,9 @@ class AsyncHiFT:
         self.total_frames = 0
         self.total_samples = 0                  # promised (see module doc)
         self.tag = None                         # caller-set label carried to on_done (e.g. WRITE index)
+        self.affinity = affinity
+        self.affinity_mask = parse_affinity(affinity)
+        self.affinity_applied = None
         self.q = queue.Queue(maxsize=max(1, int(max_pending)))
         self.err = None
         self.stats = dict(blocks=0, wait_sec=0.0, max_queue=0)
@@ -86,6 +161,8 @@ class AsyncHiFT:
 
     # ------------------------------------------------------------------ worker
     def _run(self):
+        if self.affinity_mask is not None:
+            self.affinity_applied = _apply_thread_affinity(self.affinity_mask)
         while True:
             item = self.q.get()
             try:

@@ -187,6 +187,23 @@ def accuracy(th, lm, golden_dir, prof_items=None):
     return rep
 
 
+def scale_steps_for_chunk(steps, src_chunk_ms, dst_chunk_ms):
+    """Synthetically scale recorded golden decision steps from src_chunk_ms to dst_chunk_ms (LIV-015).
+
+    Each +640 ms chunk adds 8 adapter frames (640 / 80 = 8 -> L += 8) and scales decode tokens by dst/src.
+    Returns (scaled_steps, synthetic_flag, note_or_None).
+    """
+    src, dst = float(src_chunk_ms), float(dst_chunk_ms)
+    if int(round(src)) == int(round(dst)):
+        return steps, False, None
+    delta_L = int(round((dst - src) / 80.0))
+    scale = dst / src
+    scaled = [dict(L=max(1, int(s['L']) + delta_L), n1=max(0, int(round(int(s['n1']) * scale)))) for s in steps]
+    note = (f'SYNTHETIC estimate from {src:g} ms golden -> {dst:g} ms chunk '
+            f'(L {delta_L:+d}, n1 x {scale:.3f}); re-record with bench.golden --chunk_ms {int(round(dst))} for real values')
+    return scaled, True, note
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ir_dir', required=True)
@@ -201,8 +218,14 @@ def main():
     ap.add_argument('--pad_min', type=int, default=4)
     ap.add_argument('--timing_valid', default='unknown')
     ap.add_argument('--skip_speed', action='store_true')
+    # LIV-015
+    ap.add_argument('--chunk_ms', type=float, default=1920.0,
+                    help='target chunk duration in ms (scales G1 limit and synthetically scales mismatched golden)')
+    ap.add_argument('--mem_period', type=float, default=0.2, help='system available-memory sampling period (s)')
     a = ap.parse_args()
 
+    from bench.memwatch import MemWatch, apply as judge_timing
+    watch = MemWatch(period=a.mem_period).start('run')
     import openvino as ov
     core = ov.Core()
     res = dict(ov=ov.__version__, devices=device_names(core), args=vars(a), rss_start_mb=rss_mb())
@@ -220,30 +243,43 @@ def main():
     D = int(comp['meta']['hidden_size'])
     res['meta'] = {k: v for k, v in comp['meta'].items() if k not in ('inv_freq', 'input_names', 'output_names')}
 
-    prof, prof_items = None, {}
+    prof, prof_items, golden_chunk_ms = None, {}, 1920.0
     if a.golden and os.path.exists(os.path.join(a.golden, 'g1_profile.json')):
         with open(os.path.join(a.golden, 'g1_profile.json'), encoding='utf-8') as f:
             pj = json.load(f)
         prof = pj['n1_per_step']
         prof_items = {it['id']: it for it in pj.get('items', [])}
-    n1 = a.n1 or (int(np.ceil(prof['p95'])) if prof else 30)
+        golden_chunk_ms = float(pj.get('chunk_ms') or 1920.0)
+    limit_ms = round(G1_LIMIT_MS * float(a.chunk_ms) / 1920.0, 1)
+    scale = float(a.chunk_ms) / golden_chunk_ms if golden_chunk_ms else 1.0
+    synthetic = int(round(golden_chunk_ms)) != int(round(a.chunk_ms))
+    n1 = a.n1 or (int(np.ceil(prof['p95'] * scale)) if prof else int(np.ceil(30 * scale)))
     if not a.skip_speed:
-        sp = speed(th, lm, D, a.rounds, n1)
+        watch.begin('timed')
+        try:
+            sp = speed(th, lm, D, a.rounds, n1)
+        finally:
+            watch.end('timed')
         res['speed'] = sp
         t10, t1, tl = sp['L10_ms']['p50'], sp['L1_ms']['p50'], sp['lm_head_ms']['p50']
         t10p, t1p, tlp = sp['L10_ms']['p95'], sp['L1_ms']['p95'], sp['lm_head_ms']['p95']
         r10, r1 = sp['L10_ms_legacy']['p50'], sp['L1_ms_legacy']['p50']
         r10p, r1p = sp['L10_ms_legacy']['p95'], sp['L1_ms_legacy']['p95']
         ho, hop = sp['handoff_ms']['p50'] or 0.0, sp['handoff_ms']['p95'] or 0.0
-        n1_p50 = prof['p50'] if prof else n1
-        est = dict(n1_p50=n1_p50, n1_p95=n1,
+        n1_p50 = round(prof['p50'] * scale, 2) if prof else n1
+        est = dict(chunk_ms=float(a.chunk_ms), g1_limit_ms=limit_ms, golden_chunk_ms=golden_chunk_ms,
+                   synthetic_chunk_estimate=synthetic, estimate_note=None,
+                   n1_p50=n1_p50, n1_p95=n1,
                    chunk_ms_typical_legacy=round(r10 + (n1_p50 + 1) * (r1 + tl), 1),
                    chunk_ms_p95_legacy=round(r10p + (n1 + 1) * (r1p + tlp), 1),
                    tok_per_s=round(1000.0 / (t1 + tl), 1) if t1 else None,
                    handoff_ms_p50=ho, handoff_ms_p95=hop)
-        est['G1_legacy'] = 'PASS' if est['chunk_ms_p95_legacy'] < G1_LIMIT_MS else 'FAIL'
+        est['G1_legacy'] = 'PASS' if est['chunk_ms_p95_legacy'] < limit_ms else 'FAIL'
         steps = [s for it in prof_items.values() for s in it.get('steps', [])]
         if steps:
+            steps, synth_flag, est_note = scale_steps_for_chunk(steps, golden_chunk_ms, a.chunk_ms)
+            est['synthetic_chunk_estimate'] = synth_flag
+            est['estimate_note'] = est_note
             Lmax = max(th.lens)
             lens = [1, Lmax]
             r50 = replay_estimate(steps, {1: t1, Lmax: t10}, tl, lens, th.pad_min, ho)
@@ -260,8 +296,8 @@ def main():
                        chunk_ms_replay_p50_legacy=round(float(np.percentile(l50, 50)), 1),
                        chunk_ms_replay_p95_legacy=round(float(np.percentile(l95, 95)), 1),
                        chunk_ms_replay_max_legacy=round(float(max(l95)), 1))
-            est['G1'] = 'PASS' if est['chunk_ms_replay_p95'] < G1_LIMIT_MS else 'FAIL'
-            est['G1_replay_legacy'] = 'PASS' if est['chunk_ms_replay_p95_legacy'] < G1_LIMIT_MS else 'FAIL'
+            est['G1'] = 'PASS' if est['chunk_ms_replay_p95'] < limit_ms else 'FAIL'
+            est['G1_replay_legacy'] = 'PASS' if est['chunk_ms_replay_p95_legacy'] < limit_ms else 'FAIL'
             est['gate'] = 'replay'
         else:
             est['G1'], est['gate'] = est['G1_legacy'], 'legacy'
@@ -271,7 +307,8 @@ def main():
     res['rss_peak_mb'] = rss_mb()
     if a.golden:
         res['accuracy'] = accuracy(th, lm, a.golden, prof_items)
-    res['timing_valid'] = a.timing_valid
+    watch.stop()
+    judge_timing(res, watch, a.timing_valid)
     res['thinker_stats'] = {k: (v if k != 'sec' else {L: round(s, 3) for L, s in v.items()})
                             for k, v in th.stats.items()}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

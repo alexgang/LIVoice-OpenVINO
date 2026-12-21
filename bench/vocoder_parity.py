@@ -126,12 +126,17 @@ def decoder_host_cls():
     return DecoderHost
 
 
-def live_decode(host, tokens, ref, block_tokens=48, ode_steps=5, context_sec=10., anchor_sec=0., mel_out=None):
+def live_decode(host, tokens, ref, block_tokens=48, ode_steps=5, context_sec=10., anchor_sec=0., mel_out=None,
+                flow_context_sec=None):
     """Upstream SlidingSpeechDecoder (live path, BoundedCausalHiFT) fed `block_tokens` per call, one WRITE ended by
     finish().  Returns (pcm float32, per-feed wall seconds, decoder stats).  mel_out (list): receives every new mel
-    block the decoder hands to the HiFT (= the live Flow output, in order)."""
+    block the decoder hands to the HiFT (= the live Flow output, in order).
+    flow_context_sec (LIV-015): when set, overrides only dec.capacity (= round(flow_context_sec * 25)) without
+    changing the HiFT BoundedCausalHiFT context."""
     from inference.acoustic_window import SlidingSpeechDecoder
     dec = SlidingSpeechDecoder(host, context_sec=context_sec, ode_steps=ode_steps, anchor_sec=anchor_sec)
+    if flow_context_sec is not None:
+        dec.capacity = max(1, int(round(float(flow_context_sec) * 25)))
     if mel_out is not None:
         feed0 = dec.hift.feed
 
@@ -150,7 +155,10 @@ def live_decode(host, tokens, ref, block_tokens=48, ode_steps=5, context_sec=10.
     dec.finish(emit)
     ts.append(time.perf_counter() - t0)
     pcm = torch.cat([o.reshape(1, -1) for o in out], dim=-1) if out else torch.zeros(1, 0)
-    return pcm.numpy().reshape(-1), ts, dict(blocks=dec.blocks, slides=dec.slides, hift_crops=dec.hift.crops)
+    st = dict(blocks=dec.blocks, slides=dec.slides, hift_crops=dec.hift.crops, flow_capacity=dec.capacity)
+    if flow_context_sec is not None:
+        st['flow_context_sec'] = float(flow_context_sec)
+    return pcm.numpy().reshape(-1), ts, st
 
 
 def _voice_ref(spk, p_tok, p_feat):
@@ -268,14 +276,13 @@ def flow_speed(ov_flow, opt, rng):
 
 
 def run_flow(opt, ref_flow=None, rng=None, core=None):
+    from runtime.buckets import parse_buckets
     from runtime.ov_flow import OVFlow
     rng = rng if rng is not None else np.random.default_rng(0)
     t0 = time.perf_counter()
-    buckets = opt.get('buckets')
-    if buckets and buckets != 'dyn':
-        buckets = [int(b) for b in buckets]
+    buckets, lazy = parse_buckets(opt.get('buckets'))
     ov_flow = OVFlow(opt['ir_dir'], opt['device'], pre_device=opt.get('pre_device') or 'CPU', buckets=buckets,
-                     config=opt.get('config'), core=core, precision=opt.get('precision'))
+                     config=opt.get('config'), core=core, precision=opt.get('precision'), lazy=lazy)
     if opt.get('on_compiled'):
         opt['on_compiled']()
     res = dict(component='flow', compile_sec=dict(ov_flow.compile_sec, wall=round(time.perf_counter() - t0, 2)),
@@ -288,6 +295,7 @@ def run_flow(opt, ref_flow=None, rng=None, core=None):
     if not opt.get('skip_acc') and ref_flow is not None:
         res['accuracy'] = flow_accuracy(ref_flow, ov_flow, opt, np.random.default_rng(1))
         print('[acc] flow', json.dumps({k: v for k, v in res['accuracy'].items() if k != 'per_call'}))
+    res['bucket_report'] = ov_flow.estimator.bucket_report()
     return res
 
 
@@ -350,15 +358,14 @@ def hift_speed(ov_hift, opt, rng):
 
 def run_hift(opt, hift, ref_hift=None, rng=None, core=None):
     """hift: the torch CausalHiFTGenerator serving the host parts (also the reference when ref_hift is None)."""
+    from runtime.buckets import parse_buckets
     from runtime.ov_hift import OVHiFT
     rng = rng if rng is not None else np.random.default_rng(0)
     t0 = time.perf_counter()
-    buckets = opt.get('buckets')
-    if buckets and buckets != 'dyn':
-        buckets = [int(b) for b in buckets]
+    buckets, lazy = parse_buckets(opt.get('buckets'))
     ov_h = OVHiFT(opt['ir_dir'], hift, opt['device'], buckets=buckets, config=opt.get('config'), core=core,
                   precision=opt.get('precision'), on_nan=opt.get('on_nan') or 'count',
-                  dump_feeds=opt.get('dump_feeds'), dump_tag='hift')
+                  dump_feeds=opt.get('dump_feeds'), dump_tag='hift', lazy=lazy)
     if opt.get('on_compiled'):
         opt['on_compiled']()
     res = dict(component='hift', compile_sec=dict({str(k): v for k, v in ov_h.compile_sec.items()},
@@ -373,6 +380,7 @@ def run_hift(opt, hift, ref_hift=None, rng=None, core=None):
         res['accuracy'] = hift_accuracy(ref_hift or hift, ov_h, opt, np.random.default_rng(1))
         print('[acc] hift', json.dumps(res['accuracy']))
     res['hift_stats'] = {k: v for k, v in ov_h.stats.items() if k != 'by_bucket'}
+    res['bucket_report'] = ov_h.bucket_report()
     return res
 
 
@@ -665,10 +673,12 @@ def run_vocode(opt, flow, hift, rows, frontend=None, ov=None):
     Host = decoder_host_cls()
     ov_flow, ov_hift = ov
     ov_only = bool(opt.get('ov_only'))
+    no_offline = bool(opt.get('no_offline'))
+    flow_ctx = opt.get('flow_context_sec')
     ref_host, ov_host = Host(flow, hift), Host(ov_flow, ov_hift)
     ode = int(opt.get('ode_steps', 5))
     out_dir = opt.get('save_wav')
-    conditions = dict(ode_steps=ode, ov_only=ov_only,
+    conditions = dict(ode_steps=ode, ov_only=ov_only, no_offline=no_offline, flow_context_sec=flow_ctx,
                       hift_host_shared=getattr(ov_hift, '_hift', None) is hift,
                       hift_device=getattr(ov_hift, 'device', None), flow_device=getattr(
                           getattr(ov_flow, 'estimator', None), 'device', None))
@@ -688,28 +698,31 @@ def run_vocode(opt, flow, hift, rows, frontend=None, ov=None):
                 p_tok, p_feat = frontend['prompter'](w16, max_sec=float(opt.get('prompt_sec', 10.0)),
                                                      position='head', wav24=w24)
             item.update(prompt_tokens=0 if p_tok is None else int(len(p_tok)), speaker=spk is not None)
-        a = time.perf_counter()
-        w_ov, mel_ov, _ = offline_decode(ov_host, r['tokens'], spk, p_tok, p_feat, ode)
-        t_ov = time.perf_counter() - a
-        if ov_only:
-            item['offline'] = dict(health=wav_health(w_ov), ov_sec=round(t_ov, 2))
-        else:
+        w_ov = w_ref = None
+        if not no_offline:
             a = time.perf_counter()
-            w_ref, mel_ref, s_ref = offline_decode(ref_host, r['tokens'], spk, p_tok, p_feat, ode)
-            t_ref = time.perf_counter() - a
-            item['offline'] = dict(aligned_metrics(w_ov, w_ref, mel_ov, mel_ref, hift),
-                                   ref_sec=round(t_ref, 2), ov_sec=round(t_ov, 2))
-            with torch.inference_mode():
-                h_ref = ov_hift.decode(x=mel_ref, s=s_ref, finalize=True).reshape(-1).numpy()
-                ss = ov_hift.decode(x=mel_ov, s=s_ref, finalize=True).reshape(-1).numpy()
-            item['hift_on_ref_mel'] = dict(wav_metrics(np.nan_to_num(h_ref), w_ref), health=wav_health(h_ref))
-            item['shared_source'] = dict(wav_metrics(np.nan_to_num(ss), w_ref), health=wav_health(ss))
+            w_ov, mel_ov, _ = offline_decode(ov_host, r['tokens'], spk, p_tok, p_feat, ode)
+            t_ov = time.perf_counter() - a
+            if ov_only:
+                item['offline'] = dict(health=wav_health(w_ov), ov_sec=round(t_ov, 2))
+            else:
+                a = time.perf_counter()
+                w_ref, mel_ref, s_ref = offline_decode(ref_host, r['tokens'], spk, p_tok, p_feat, ode)
+                t_ref = time.perf_counter() - a
+                item['offline'] = dict(aligned_metrics(w_ov, w_ref, mel_ov, mel_ref, hift),
+                                       ref_sec=round(t_ref, 2), ov_sec=round(t_ov, 2))
+                with torch.inference_mode():
+                    h_ref = ov_hift.decode(x=mel_ref, s=s_ref, finalize=True).reshape(-1).numpy()
+                    ss = ov_hift.decode(x=mel_ov, s=s_ref, finalize=True).reshape(-1).numpy()
+                item['hift_on_ref_mel'] = dict(wav_metrics(np.nan_to_num(h_ref), w_ref), health=wav_health(h_ref))
+                item['shared_source'] = dict(wav_metrics(np.nan_to_num(ss), w_ref), health=wav_health(ss))
         if not opt.get('no_live'):
             vref = _voice_ref(spk, p_tok, p_feat) if (spk is not None or p_tok is not None) else None
             if vref is not None and p_tok is not None and len(p_tok) > 50:      # live: 2 s source prompt (tail)
                 vref = _voice_ref(spk, p_tok[-50:], p_feat[:, -100:])
             m_ov = []
-            l_ov, ts, st = live_decode(ov_host, r['tokens'], vref, ode_steps=ode, mel_out=m_ov)
+            l_ov, ts, st = live_decode(ov_host, r['tokens'], vref, ode_steps=ode, mel_out=m_ov,
+                                       flow_context_sec=flow_ctx)
             if ov_only:
                 item['live'] = dict(health=wav_health(l_ov), feed_ms=stats(ts), **st)
             else:
@@ -719,7 +732,9 @@ def run_vocode(opt, flow, hift, rows, frontend=None, ov=None):
                 item['live'] = dict(aligned_metrics(l_ov, l_ref, cat(m_ov), cat(m_ref), hift), feed_ms=stats(ts),
                                     **st)
         if out_dir:
-            kinds = [('ov', w_ov)] + ([] if ov_only else [('ref', w_ref)])
+            kinds = []
+            if not no_offline:
+                kinds += [('ov', w_ov)] + ([] if ov_only else [('ref', w_ref)])
             if 'live' in item:
                 kinds += [('ov_live', l_ov)] + ([] if ov_only else [('ref_live', l_ref)])
             for kind, w in kinds:
@@ -727,7 +742,7 @@ def run_vocode(opt, flow, hift, rows, frontend=None, ov=None):
                 save_wav(path, np.nan_to_num(w))
                 manifest.append(dict(id=r['id'], kind=kind, wav=os.path.abspath(path), lang=item_lang(r['id']),
                                      text=r.get('text'), ok=wav_health(w)['ok']))
-        if opt.get('golden_wav_dir') and not ov_only:
+        if opt.get('golden_wav_dir') and not ov_only and not no_offline:
             g = os.path.join(opt['golden_wav_dir'], f"{r['id']}.wav")
             if os.path.isfile(g):
                 gw = load_wav(g, SR24)

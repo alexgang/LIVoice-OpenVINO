@@ -140,7 +140,8 @@ def talker_mask_slots(cpos, M, ring, pin_sos, visible_start=0):
 
 class OVTalkerDecodeGraph:
     def __init__(self, talker=None, max_len=None, *, ring=False, pin_sos=False, ir_dir=None, device='GPU.0',
-                 compiled=None, core=None, config=None, pad_min=4, on_nan='fallback', wrap_prefill=None):
+                 compiled=None, core=None, config=None, pad_min=4, on_nan='fallback', wrap_prefill=None,
+                 profile=False):
         if compiled is None:
             if isinstance(talker, (str, os.PathLike)):
                 ir_dir = str(talker)
@@ -161,6 +162,7 @@ class OVTalkerDecodeGraph:
             raise ValueError('pinned SOS requires a ring with at least two positions')
         self.pad_min = int(pad_min)
         self.on_nan = on_nan
+        self.profile = bool(profile)
         self.wrap_prefill = wrap_prefill or compiled.get('wrap_prefill') or 'steps'
         if self.wrap_prefill not in WRAP_MODES:
             raise ValueError(f'wrap_prefill must be one of {WRAP_MODES}')
@@ -171,7 +173,8 @@ class OVTalkerDecodeGraph:
         self.on_advance = None
         self.pos = 0
         self.stats = dict(steps={}, sec={}, padded=0, handoffs=0, handoff_sec=0.0, nan_events=0, fallbacks=0,
-                          wrap_prefills=0, wrap_windowed=0)
+                          wrap_prefills=0, wrap_windowed=0,
+                          profile=dict(hide_sec=0.0, feeds_sec=0.0, set_sec=0.0, infer_sec=0.0, out_sec=0.0, calls=0))
         self._emb = None
         self._bind()
         self.reset()
@@ -309,18 +312,46 @@ class OVTalkerDecodeGraph:
         key = L
         if L == 'dyn':
             L = nv
+        if not self.profile:
+            if nv < L:
+                xs = np.concatenate([xs, np.zeros((L - nv, xs.shape[1]), dtype=xs.dtype)], axis=0)
+                self.stats['padded'] += 1
+            feeds = self._feeds(cpos, L, nv, hide)
+            feeds['x'] = xs[None]
+            self._handoff(key)
+            req = self.requests[key]
+            t0 = time.perf_counter()
+            req.infer(feeds)
+            self.stats['sec'][key] += time.perf_counter() - t0
+            self.stats['steps'][key] += 1
+            return np.array(req.get_tensor(self.out_port[key]).data[0, :nv], dtype=np.float32)
+        import openvino as ov
+        pr = self.stats['profile']
+        tf0 = time.perf_counter()
         if nv < L:
             xs = np.concatenate([xs, np.zeros((L - nv, xs.shape[1]), dtype=xs.dtype)], axis=0)
             self.stats['padded'] += 1
         feeds = self._feeds(cpos, L, nv, hide)
         feeds['x'] = xs[None]
+        pr['feeds_sec'] += time.perf_counter() - tf0
         self._handoff(key)
         req = self.requests[key]
-        t0 = time.perf_counter()
-        req.infer(feeds)
-        self.stats['sec'][key] += time.perf_counter() - t0
+        ts0 = time.perf_counter()
+        for name, val in feeds.items():
+            req.set_tensor(name, ov.Tensor(np.ascontiguousarray(val)))
+        ti0 = time.perf_counter()
+        pr['set_sec'] += ti0 - ts0
+        req.start_async()
+        req.wait()
+        to0 = time.perf_counter()
+        dt_inf = to0 - ti0
+        pr['infer_sec'] += dt_inf
+        pr['calls'] += 1
+        self.stats['sec'][key] += dt_inf
         self.stats['steps'][key] += 1
-        return np.array(req.get_tensor(self.out_port[key]).data[0, :nv], dtype=np.float32)
+        out = np.array(req.get_tensor(self.out_port[key]).data[0, :nv], dtype=np.float32)
+        pr['out_sec'] += time.perf_counter() - to0
+        return out
 
     def _plan(self, n):
         if self.dyn_len:
@@ -339,7 +370,12 @@ class OVTalkerDecodeGraph:
     def _forward(self, x, cpos, hide_later=False):
         dtype = x.dtype
         xs = x.detach().to(torch.float32).cpu().numpy()[0]
-        hide = self._hide_later(cpos) if hide_later else None
+        if self.profile and hide_later:
+            t0 = time.perf_counter()
+            hide = self._hide_later(cpos)
+            self.stats['profile']['hide_sec'] += time.perf_counter() - t0
+        else:
+            hide = self._hide_later(cpos) if hide_later else None
         outs, i = [], 0
         for L, nv in self._plan(len(cpos)):
             hd = hide[i:i + nv] if hide is not None else None

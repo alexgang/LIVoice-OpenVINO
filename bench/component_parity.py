@@ -433,6 +433,7 @@ def _run_decoder_component(a, opt, out, rng, core):
                   vad=a.vad)
         res = vp.run_frontend(fo, wavs, ref, core)
     else:                                                           # vocode
+        from runtime.buckets import parse_buckets
         from runtime.ov_flow import OVFlow
         from runtime.ov_frontend import OVCampPlus, OVSourcePrompt
         from runtime.ov_hift import OVHiFT
@@ -443,11 +444,18 @@ def _run_decoder_component(a, opt, out, rng, core):
         rows = vp.read_token_rows(a.tokens_jsonl, a.items, set(a.item_ids) if a.item_ids else None)
         if not rows:
             raise SystemExit(f'no rows with speech_tokens in {a.tokens_jsonl}')
+        fb, flazy = parse_buckets(a.buckets)
+        if a.hift_buckets:
+            hb, hlazy = parse_buckets(a.hift_buckets)
+        elif fb == 'dyn':
+            hb, hlazy = 'dyn', False
+        else:
+            hb, hlazy = None, False
         t0 = time.perf_counter()
-        ov_pair = (OVFlow(a.flow_ir, a.device, pre_device=a.pre_device, buckets=a.buckets, config=opt['config'],
-                          core=core, precision=a.precision),
+        ov_pair = (OVFlow(a.flow_ir, a.device, pre_device=a.pre_device, buckets=fb, config=opt['config'],
+                          core=core, precision=a.precision, lazy=flazy),
                    OVHiFT(a.hift_ir, hift, a.hift_device,
-                          buckets=a.hift_buckets or (a.buckets if a.buckets == 'dyn' else None),
+                          buckets=hb, lazy=hlazy,
                           config=opt['hift_config'], core=core, on_nan=a.hift_on_nan,
                           dump_feeds=a.dump_hift_feeds, dump_tag='vocode'))
         out['compile_sec'] = round(time.perf_counter() - t0, 2)
@@ -459,6 +467,7 @@ def _run_decoder_component(a, opt, out, rng, core):
         opt['share_noise'] = a.shared_noise
         res = vp.run_vocode(opt, flow, hift, rows, fe, ov_pair)
         res['hift_stats'] = {k: v for k, v in ov_pair[1].stats.items() if k != 'by_bucket'}
+        res['buckets'] = dict(flow=ov_pair[0].estimator.bucket_report(), hift=ov_pair[1].bucket_report())
     res['peak_rss_mb'] = peak_rss_mb()
     return res
 
@@ -566,6 +575,11 @@ def main():
     ap.add_argument('--ov_only', action='store_true',
                     help='vocode: intelligibility path -- OV wavs only (no torch reference), + --asr_manifest')
     ap.add_argument('--asr_manifest', default=None, help='vocode: jsonl of the written wavs for tools/asr_roundtrip.py')
+    # LIV-015
+    ap.add_argument('--mem_period', type=float, default=0.2, help='system available-memory sampling period (s)')
+    ap.add_argument('--flow_context_sec', type=float, default=None,
+                    help='vocode: Flow left context seconds for OV live decode (e.g. 7.9 for T600; torch ref stays 10 s)')
+    ap.add_argument('--no_offline', action='store_true', help='vocode: skip offline decode, run live decode only')
     a = ap.parse_args()
     from runtime.devices import DEFAULT_PLACEMENT
     if a.device is None:
@@ -573,12 +587,8 @@ def main():
                         hift=DEFAULT_PLACEMENT['hift']).get(a.component, 'GPU.0')
     if a.hift_device is None:
         a.hift_device = a.device if a.component == 'hift' else DEFAULT_PLACEMENT['hift']
-    if a.buckets and a.buckets != ['dyn']:
-        a.buckets = [int(b) for b in a.buckets]
-    elif a.buckets == ['dyn']:
-        a.buckets = 'dyn'
-    if a.hift_buckets:
-        a.hift_buckets = 'dyn' if a.hift_buckets == ['dyn'] else [int(b) for b in a.hift_buckets]
+    from bench.memwatch import MemWatch, apply as judge_timing
+    watch = MemWatch(period=a.mem_period).start('run')
     import openvino as ov
     core = ov.Core()
     cfg, info = compile_config(core, a.device, turbo=not a.no_turbo, cache_dir=a.cache_dir)
@@ -588,8 +598,10 @@ def main():
     rng = np.random.default_rng(a.seed)
     need_ref = not a.skip_acc
     if (need_ref or a.component in ('hift', 'vocode')) and not (a.model_dir or a.component == 'frontend'):
+        watch.stop()
         raise SystemExit(f'{a.component} needs --model_dir (accuracy reference / HiFT host parts)')
     if a.component in ('encoder', 'talker', 'flow', 'hift') and not a.ir_dir:
+        watch.stop()
         raise SystemExit('--ir_dir is required')
     from runtime.devices import parse_kv
     extra = parse_kv(a.extra_config)
@@ -607,43 +619,57 @@ def main():
         if not a.hift_device.startswith('CPU'):
             hc.update(extra)
         opt['hift_config'] = hc
-    if a.component in ('flow', 'hift', 'frontend', 'vocode'):
-        wd = _npu_compile_watchdog(a, out)
-        opt['on_compiled'] = wd.cancel if wd else None
-        res = _run_decoder_component(a, opt, out, rng, core)
-        if wd:
-            wd.cancel()
-    elif a.component == 'encoder':
-        ref, mel = None, None
-        if need_ref:
-            from export.upstream_load import load_si
-            t0 = time.perf_counter()
-            model = load_si(a.model_dir, 'float32', keep=('audio',))
-            out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
-            ref = (model.audio_encoder, model.audio_proj)
-        wavs = a.wav or (_wavs_from_items(a.items, a.item_ids) if a.items else None)
-        if wavs:
-            if not a.model_dir:
-                raise SystemExit('--wav/--items need --model_dir (Voxtral feature extractor config)')
-            mel = load_mel(a.model_dir, wavs, a.seconds)
-            out['wavs'] = [os.path.basename(w) for w in wavs]
-        res = run_encoder(opt, ref, mel, rng, core)
-    else:
-        ref = None
-        if need_ref:
-            from export.upstream_load import load_si
-            t0 = time.perf_counter()
-            model = load_si(a.model_dir, 'float32', keep=('talker',))
-            out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
-            ref = dict(talker=model.talker, fuse=model._fuse_talker_condition, text_embed=model.talker_text_embed,
-                       bridge_dim=int(model.talker.thinker_proj.up.in_features),
-                       text_vocab=int(model.talker_text_embed.num_embeddings))
-        opt['self_check'] = a.device.upper().startswith('NPU') and not a.no_self_check
-        if a.bridge_device:
-            opt['bridge_config'], _ = compile_config(core, a.bridge_device, turbo=not a.no_turbo,
-                                                     cache_dir=a.cache_dir)
-        res = run_talker(opt, ref, rng, core)
+    try:
+        if a.component in ('flow', 'hift', 'frontend', 'vocode'):
+            wd = _npu_compile_watchdog(a, out)
+
+            def _on_compiled():
+                wd.cancel()
+                watch.begin('timed')
+
+            opt['on_compiled'] = _on_compiled if wd else None
+            if not wd:
+                watch.begin('timed')
+            res = _run_decoder_component(a, opt, out, rng, core)
+            if wd:
+                wd.cancel()
+        elif a.component == 'encoder':
+            ref, mel = None, None
+            if need_ref:
+                from export.upstream_load import load_si
+                t0 = time.perf_counter()
+                model = load_si(a.model_dir, 'float32', keep=('audio',))
+                out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
+                ref = (model.audio_encoder, model.audio_proj)
+            wavs = a.wav or (_wavs_from_items(a.items, a.item_ids) if a.items else None)
+            if wavs:
+                if not a.model_dir:
+                    raise SystemExit('--wav/--items need --model_dir (Voxtral feature extractor config)')
+                mel = load_mel(a.model_dir, wavs, a.seconds)
+                out['wavs'] = [os.path.basename(w) for w in wavs]
+            watch.begin('timed')
+            res = run_encoder(opt, ref, mel, rng, core)
+        else:
+            ref = None
+            if need_ref:
+                from export.upstream_load import load_si
+                t0 = time.perf_counter()
+                model = load_si(a.model_dir, 'float32', keep=('talker',))
+                out['ref_load_sec'] = round(time.perf_counter() - t0, 1)
+                ref = dict(talker=model.talker, fuse=model._fuse_talker_condition, text_embed=model.talker_text_embed,
+                           bridge_dim=int(model.talker.thinker_proj.up.in_features),
+                           text_vocab=int(model.talker_text_embed.num_embeddings))
+            opt['self_check'] = a.device.upper().startswith('NPU') and not a.no_self_check
+            if a.bridge_device:
+                opt['bridge_config'], _ = compile_config(core, a.bridge_device, turbo=not a.no_turbo,
+                                                         cache_dir=a.cache_dir)
+            watch.begin('timed')
+            res = run_talker(opt, ref, rng, core)
+    finally:
+        watch.end('timed')
+        watch.stop()
     out.update(res)
+    judge_timing(out, watch, a.timing_valid)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8') as f:
         json.dump(out, f, indent=1, default=str)
