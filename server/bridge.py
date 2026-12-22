@@ -369,7 +369,7 @@ class BackgroundBridgeServer:
     def _run(self):
         from aiohttp import web
 
-        loop = asyncio.new_event_loop()
+        loop = asyncio.SelectorEventLoop() if sys.platform == 'win32' else asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
         try:
@@ -419,6 +419,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if sys.platform == 'win32':
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     if a.mock:
         from runtime.patch import MockLiveEngine
         engine = MockLiveEngine(on_log=log.info)

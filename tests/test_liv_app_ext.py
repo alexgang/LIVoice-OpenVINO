@@ -156,7 +156,15 @@ def test_bridge_http_and_websocket_roundtrip():
                         if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data).get('event') == 'done':
                             break
 
-    asyncio.run(_run())
+    import sys
+    if sys.platform == 'win32':
+        loop = asyncio.SelectorEventLoop()
+        try:
+            loop.run_until_complete(_run())
+        finally:
+            loop.close()
+    else:
+        asyncio.run(_run())
 
 
 def test_wav_file_streamer_and_gui_import(tmp_path):
