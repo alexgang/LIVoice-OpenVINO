@@ -67,6 +67,58 @@ def _sys_avail_mb() -> Optional[float]:
         return None
 
 
+_FADE_IN_24K = (0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, 240))).astype(np.float32)
+
+
+def _adaptive_talker_cap(cond_len: int, max_speech_tokens: int) -> int:
+    """Upper bound on speech tokens for a single WRITE segment."""
+    if cond_len <= 0:
+        return int(max_speech_tokens)
+    return min(int(max_speech_tokens), max(56, int(cond_len) * 14 + 20))
+
+
+def _detect_talker_collapse(seg_tokens: List[int], next_token: int,
+                            cond_len: int, adaptive_cap: int,
+                            ras_history: Optional[List[tuple]] = None) -> Optional[str]:
+    """Detect runaway/repeating/RAS-masked Talker speech tokens before yielding next_token."""
+    if len(seg_tokens) >= adaptive_cap:
+        return 'ratio_cap'
+    if ras_history is not None and len(ras_history) >= 18:
+        win = ras_history[-18:]
+        fb_rate = sum(1 for fb, _rm in win if fb) / 18.0
+        rm_mean = sum(rm for _fb, rm in win) / 18.0
+        if fb_rate >= 0.50 and rm_mean >= 0.45:
+            return 'ras_collapse'
+    cand = seg_tokens + [int(next_token)]
+    n = len(cand)
+    if n >= 15 and len(set(cand[-12:])) == 1:
+        return 'repeat_stall'
+    for p in range(2, 9):
+        if (n >= p * 4
+                and len(set(cand[-p:])) > 1
+                and cand[-p:] == cand[-2 * p:-p] == cand[-3 * p:-2 * p] == cand[-4 * p:-3 * p]):
+            return 'repeat_loop'
+    if n >= 32 and len(set(cand[-32:])) / 32.0 < 0.30:
+        return 'low_diversity'
+    if cond_len > 0 and n > max(50, cond_len * 13) and n >= 24 and len(set(cand[-24:])) / 24.0 < 0.45:
+        return 'stretch_collapse'
+    return None
+
+
+def _dual_thinker_limits(max_len: int) -> dict:
+    """Return DualThinker handoff thresholds scaled for the compiled cache capacity."""
+    if max_len >= 2048:
+        return {}
+    if max_len >= 1024:
+        return dict(start_soft=384, start_hard=512, switch_soft=640, switch_hard=832, min_context=128)
+    s_soft = max(64, int(max_len * 0.375))
+    s_hard = max(s_soft, int(max_len * 0.5))
+    sw_soft = max(s_hard + 16, int(max_len * 0.625))
+    sw_hard = max(sw_soft, int(max_len * 0.8125))
+    return dict(start_soft=s_soft, start_hard=s_hard, switch_soft=sw_soft, switch_hard=sw_hard,
+                min_context=max(32, int(max_len * 0.125)))
+
+
 def _talker_lens_for_device(tm: dict, device: str):
     """NPU rejects talker_dyn.xml dynamic shapes; use static IRs on NPU."""
     if tm.get('dyn_len') and not str(device).upper().startswith('NPU'):
@@ -143,11 +195,95 @@ class _OVHostTalker:
     def stream_generate(self, state, cond_chunk=None, finalize=False,
                         max_speech_tokens=750, top_k=25, top_p=0.8,
                         win_size=10, tau_r=0.1, input_observer=None):
-        return self._SITalker.stream_generate(
-            self, state, cond_chunk=cond_chunk, finalize=finalize,
-            max_speech_tokens=max_speech_tokens, top_k=top_k, top_p=top_p,
-            win_size=win_size, tau_r=tau_r, input_observer=input_observer,
-        )
+        if finalize:
+            state.guard_stop_reason = None
+            yield from self._SITalker.stream_generate(
+                self, state, cond_chunk=cond_chunk, finalize=True,
+                max_speech_tokens=max_speech_tokens, top_k=top_k, top_p=top_p,
+                win_size=win_size, tau_r=tau_r, input_observer=input_observer,
+            )
+            return
+
+        import torch
+
+        dtype = state.dtype
+        pieces = []
+        if cond_chunk is not None:
+            pieces.append(cond_chunk.to(dtype))
+            state.cond_consumed += cond_chunk.size(1)
+        if state.pending is not None:
+            pieces.insert(0, state.pending)
+            state.pending = None
+        if not pieces:
+            return
+
+        lm_input = torch.cat(pieces, dim=1)
+        cond_len = int(cond_chunk.size(1)) if cond_chunk is not None else 0
+        adaptive_cap = _adaptive_talker_cap(cond_len, max_speech_tokens)
+        state.n_seg += 1
+        state.last_stop_reason = None
+        state.guard_stop_reason = None
+        seg_tokens: List[int] = []
+        ras_history: List[tuple] = []
+
+        with torch.inference_mode():
+            for _ in range(adaptive_cap + 1):
+                if input_observer is not None:
+                    input_observer(lm_input)
+                if state.graph is not None:
+                    hidden = (state.graph.step(lm_input) if lm_input.size(1) == 1
+                              else state.graph.prefill(lm_input))
+                else:
+                    out = self.backbone(
+                        inputs_embeds=lm_input,
+                        past_key_values=state.past_key_values,
+                        use_cache=True,
+                    )
+                    state.past_key_values = out.past_key_values
+                    hidden = out.last_hidden_state
+                logp = self.llm_decoder(hidden[:, -1]).log_softmax(dim=-1)
+                step_trace: list = []
+                token = self._ras_sampling(
+                    logp[0], state.decoded, top_k, top_p, win_size, tau_r,
+                    ignore_eos=True, allow_tokens=(self.fill_token,),
+                    trace=step_trace,
+                )
+                ext_trace = getattr(state, 'sampling_trace', None)
+                if ext_trace is not None and step_trace:
+                    ext_trace.extend(step_trace)
+                if step_trace:
+                    _primary, _tok, used_fb, metrics = step_trace[0]
+                    ras_history.append((bool(used_fb), float(metrics[3])))
+                if token == self.fill_token:
+                    state.n_fill += 1
+                    state.last_stop_reason = 'fill'
+                    state.seg_lens.append(len(seg_tokens))
+                    return
+                if token == self.eos_token:
+                    state.finished = True
+                    state.last_stop_reason = 'eos'
+                    state.seg_lens.append(len(seg_tokens))
+                    return
+                reason = _detect_talker_collapse(
+                    seg_tokens, token, cond_len, adaptive_cap, ras_history=ras_history,
+                )
+                if reason is not None:
+                    # Stop cleanly before yielding or appending token: previous token
+                    # is already in KV and state.pending is None, matching a fill stop.
+                    state.guard_stop_reason = reason
+                    state.n_fill += 1
+                    state.last_stop_reason = 'fill'
+                    state.seg_lens.append(len(seg_tokens))
+                    return
+                state.decoded.append(token)
+                seg_tokens.append(int(token))
+                yield token
+                lm_input = self.speech_embedding.weight[token].reshape(1, 1, -1).to(dtype)
+
+        state.guard_stop_reason = 'ratio_cap'
+        state.n_fill += 1
+        state.last_stop_reason = 'fill'
+        state.seg_lens.append(len(seg_tokens))
 
     def _ras_sampling(self, *args, **kwargs):
         return self._SITalker._ras_sampling(self, *args, **kwargs)
@@ -353,6 +489,19 @@ class MockStreamHandle:
         self._closed = True
         self._buf = np.empty(0, dtype=np.float32)
 
+    def session_summary(self) -> dict:
+        return {
+            'direction': self.direction,
+            'chunks': self.metrics.chunks,
+            'writes': self.metrics.writes,
+            'waits': self.metrics.waits,
+            'in_sec': self.metrics.in_sec,
+            'out_sec': self.metrics.out_sec,
+            'guard_triggers': 0,
+            'write_log': [],
+            'active_devices': dict(self.metrics.active_devices or {}),
+        }
+
 
 class MockLiveEngine:
     """Zero-weight engine sharing the exact interface of OVLiveEngine."""
@@ -443,6 +592,9 @@ class OVStreamHandle:
         self._in_samples = 0
         self._out_samples = 0
         self._pcm_lock = threading.Lock()
+        self._fade_pos = _FADE_IN_24K.size
+        self.write_log: List[dict] = []
+        self.guard_triggers = 0
         self._t_step = 0.0
         self.metrics = LiveMetrics(
             chunk_ms=int(self.cfg['chunk_ms']),
@@ -458,6 +610,11 @@ class OVStreamHandle:
             arr = np.asarray(samples, dtype=np.float32).reshape(-1)
             if arr.size:
                 with self._pcm_lock:
+                    if self._fade_pos < _FADE_IN_24K.size:
+                        n = min(arr.size, _FADE_IN_24K.size - self._fade_pos)
+                        arr = arr.copy()
+                        arr[:n] *= _FADE_IN_24K[self._fade_pos:self._fade_pos + n]
+                        self._fade_pos += n
                     self._out_samples += int(arr.size)
                     self.metrics.out_sec = round(self._out_samples / 24000.0, 2)
                 if self.on_pcm:
@@ -479,6 +636,31 @@ class OVStreamHandle:
                 self.metrics.writes += 1
             elif kind == 'WAIT':
                 self.metrics.waits += 1
+            elif kind == 'SPEECH':
+                codes = int(ev.get('codes', 0))
+                clen = int(ev.get('cond_len', 0))
+                sess = getattr(self, 'session', None)
+                tk = getattr(sess, 'talker', None) if sess is not None else None
+                guard_reason = getattr(tk, 'guard_stop_reason', None) if tk is not None else None
+                st_th = getattr(getattr(sess, 'run', None), 'static', None) if sess is not None else None
+                entry = {
+                    'write_id': int(ev.get('write_id', 0)),
+                    'cond_len': clen,
+                    'codes': codes,
+                    'ratio': round(codes / max(1, clen), 2),
+                    'stop_reason': ev.get('stop_reason'),
+                    'guard_reason': guard_reason,
+                    'src_done': bool(getattr(sess, 'src_done', False)) if sess is not None else False,
+                    'talker_pos': ev.get('after'),
+                    'thinker_pos': int(st_th.pos) if st_th is not None else None,
+                }
+                self.write_log.append(entry)
+                if guard_reason:
+                    self.guard_triggers += 1
+                    self.engine._log(
+                        f'  [guard] WRITE #{entry["write_id"]} 触发 Talker 保护：{guard_reason} '
+                        f'(cond={clen}, codes={codes})'
+                    )
             self.metrics.avail_mem_mb = _sys_avail_mb()
             if self.on_metrics:
                 self.on_metrics(self.metrics.to_dict())
@@ -518,8 +700,10 @@ class OVStreamHandle:
                 speaker=engine._speaker,
                 prompter=engine._prompter,
                 chunk_ms=int(self.cfg['chunk_ms']),
+                max_tail_steps=3,
                 write_threshold=wt,
                 acoustic_window_sec=10.0,
+                anchor_sec=0.0,
                 pin_talker_sos=True,
                 flush_write_tail=True,
                 dual=False,
@@ -530,6 +714,8 @@ class OVStreamHandle:
                 keep_source=False,
                 on_source=lambda _w: None,
             )
+            if self.gate is not None:
+                self.session._awaiting_speech = True
             orig_new_decoder = self.session._new_decoder
 
             def _wrapped_new_decoder(*a, **kw):
@@ -543,10 +729,20 @@ class OVStreamHandle:
         enc = self.engine._ov_encoder
         enc_s = float(enc.stats.get('sec', 0.0)) if enc is not None else 0.0
         st_th = getattr(getattr(self.session, 'run', None), 'static', None)
-        th_s = float(sum(st_th.stats.get('sec', {}).values())) if st_th is not None else 0.0
+        if st_th is None:
+            th_s = 0.0
+        elif hasattr(st_th, 'runners'):
+            th_s = float(sum(sum(r.stats.get('sec', {}).values()) for r in st_th.runners))
+        else:
+            th_s = float(sum(st_th.stats.get('sec', {}).values()))
         hift = self.engine._ov_hift
         hift_s = (float(hift.stats.get('sec', 0.0)) + float(hift.stats.get('host_sec', 0.0))) if hift is not None else 0.0
         return enc_s, th_s, hift_s
+
+    def _reset_silence(self):
+        self.session.reset_after_silence()
+        with self._pcm_lock:
+            self._fade_pos = 0
 
     def push_pcm(self, wav16: np.ndarray):
         if self._closed:
@@ -562,7 +758,7 @@ class OVStreamHandle:
             chunks = [x]
         for ch in chunks:
             if ch is None:
-                self.session.reset_after_silence()
+                self._reset_silence()
                 continue
             enc0, th0, hf0 = self._stats_snapshot()
             t0 = time.perf_counter()
@@ -591,13 +787,28 @@ class OVStreamHandle:
         try:
             if self.gate is not None:
                 for ch in self.gate.push(np.empty(0, dtype=np.float32), final=True):
-                    if ch is not None:
+                    if ch is None:
+                        self._reset_silence()
+                    else:
                         self.session.push(ch)
             self.session.finish()
             if self._async_hift is not None:
                 self._async_hift.drain()
         finally:
             self.close()
+
+    def session_summary(self) -> dict:
+        return {
+            'direction': self.direction,
+            'chunks': self.metrics.chunks,
+            'writes': self.metrics.writes,
+            'waits': self.metrics.waits,
+            'in_sec': self.metrics.in_sec,
+            'out_sec': self.metrics.out_sec,
+            'guard_triggers': self.guard_triggers,
+            'write_log': list(self.write_log),
+            'active_devices': dict(self.metrics.active_devices or {}),
+        }
 
     def close(self):
         if not self._closed:

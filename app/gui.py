@@ -15,6 +15,7 @@ Features modeled after LiveCaption + EXT:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import sys
@@ -145,6 +146,9 @@ class LIVoiceDesktopApp:
         self._ui_q: 'queue.Queue[tuple]' = queue.Queue()
         self._caption_buf = ''
         self._running = False
+        self._stopping = False
+        self._stop_thread: Optional[threading.Thread] = None
+        self._draining_player: Optional[WinMMPCMPlayer] = None
         self._busy_loading = False
         self._suppress_trace = False
 
@@ -305,7 +309,7 @@ class LIVoiceDesktopApp:
 
         self.start_btn = ttk.Button(ctrl_row, text='开始同传', command=self._start_session)
         self.start_btn.pack(side='right', padx=4)
-        self.stop_btn = ttk.Button(ctrl_row, text='停止', command=self._stop_session, state='disabled')
+        self.stop_btn = ttk.Button(ctrl_row, text='停止', command=lambda: self._stop_session(drain=False), state='disabled')
         self.stop_btn.pack(side='right', padx=4)
 
         br_row = ttk.Frame(io_box)
@@ -440,7 +444,7 @@ class LIVoiceDesktopApp:
     def _init_engine_async(self, auto_start_bridge: bool = False):
         if self._busy_loading:
             return
-        if self._running:
+        if self._running or self._stopping:
             messagebox.showinfo('提示', '请先停止当前同传会话，再重载引擎。')
             return
         self._busy_loading = True
@@ -484,7 +488,7 @@ class LIVoiceDesktopApp:
             self.src_mode_var.set('file')
 
     def _start_session(self):
-        if self._running:
+        if self._running or self._stopping:
             return
         if self.engine is None or not self.engine.status_dict().get('loaded'):
             messagebox.showinfo('提示', '请先点击「加载 / 重载引擎」。')
@@ -546,27 +550,66 @@ class LIVoiceDesktopApp:
         if self.player is not None:
             self.player.write(pcm)
 
-    def _stop_session(self):
+    def _stop_session(self, *, drain: bool = False, sync: bool = False):
+        if self._stopping:
+            if not drain and self._draining_player is not None:
+                self._draining_player.abort()
+            if sync and self._stop_thread is not None and self._stop_thread.is_alive():
+                self._stop_thread.join(timeout=5.0)
+                self._stop_thread = None
+                self._stopping = False
+            return
         if not self._running:
             return
         self._running = False
+        self._stopping = True
+        self.start_btn.configure(state='disabled')
+        self.stop_btn.configure(state='normal' if drain else 'disabled')
+        self.status_var.set('正在完成尾段合成与播放…' if drain else '正在停止…')
         sr, self.source_runner = self.source_runner, None
-        if sr is not None:
-            sr.stop()
         sess, self.session = self.session, None
-        if sess is not None:
-            try:
-                sess.finish()
-            except Exception:                               # noqa: BLE001
-                pass
         pl, self.player = self.player, None
-        if pl is not None:
-            pl.stop()
-        self.start_btn.configure(state='normal')
-        self.stop_btn.configure(state='disabled')
-        if self.engine is not None and self.engine.status_dict().get('loaded'):
-            tag = 'Mock 就绪' if self.engine.status_dict().get('mock') else 'OV 就绪'
-            self.status_var.set(tag)
+        self._draining_player = pl if drain else None
+
+        def _do_stop():
+            try:
+                if sr is not None:
+                    sr.stop()
+                summary = None
+                if sess is not None:
+                    try:
+                        if drain:
+                            sess.finish()
+                        else:
+                            sess.close()
+                    except Exception:                       # noqa: BLE001
+                        _write_gui_log(f'会话收尾异常:\n{traceback.format_exc()}')
+                    if hasattr(sess, 'session_summary'):
+                        try:
+                            summary = sess.session_summary()
+                        except Exception:                   # noqa: BLE001
+                            summary = None
+                if summary is not None:
+                    _write_gui_log(f'会话结束 summary={json.dumps(summary, ensure_ascii=False)}')
+                if pl is not None:
+                    pl.stop(drain=drain)
+            finally:
+                self._draining_player = None
+
+        if sync:
+            _do_stop()
+            self._stopping = False
+            self._stop_thread = None
+        else:
+            def _bg():
+                try:
+                    _do_stop()
+                finally:
+                    self._ui_q.put(('session_stopped', None))
+
+            t = threading.Thread(target=_bg, name='liv-session-stop', daemon=True)
+            self._stop_thread = t
+            t.start()
 
     # ------------------------------------------------------------------ Bridge toggle
     def _on_bridge_toggle(self):
@@ -662,7 +705,15 @@ class LIVoiceDesktopApp:
                         f'Chunk: {cm}ms  |  可用内存: {mem_s}'
                     )
                 elif kind == 'source_done':
-                    self._stop_session()
+                    self._stop_session(drain=True)
+                elif kind == 'session_stopped':
+                    self._stopping = False
+                    self._stop_thread = None
+                    self.start_btn.configure(state='normal')
+                    self.stop_btn.configure(state='disabled')
+                    if self.engine is not None and self.engine.status_dict().get('loaded'):
+                        tag = 'Mock 就绪' if self.engine.status_dict().get('mock') else 'OV 就绪'
+                        self.status_var.set(f'{tag} ({self.engine.status_dict()["config"]["chunk_ms"]}ms)')
                 elif kind == 'engine_ready':
                     eng, auto_br = payload
                     self.engine = eng
@@ -681,7 +732,7 @@ class LIVoiceDesktopApp:
                     self._log_caption(f'\n[引擎加载失败] {payload[0]}\n')
                     messagebox.showerror('引擎加载失败', payload[0])
                 elif kind == 'session_error':
-                    self._stop_session()
+                    self._stop_session(drain=False)
                     self.status_var.set('推理异常')
                     self._log_caption(f'\n[推理异常] {payload[0]}\n')
                     messagebox.showerror('同传推理异常', payload[0])
@@ -690,7 +741,7 @@ class LIVoiceDesktopApp:
         self.root.after(80, self._poll_ui_queue)
 
     def on_close(self):
-        self._stop_session()
+        self._stop_session(drain=False, sync=True)
         self._toggle_bridge_off()
         if self.floating is not None:
             self.floating.destroy()

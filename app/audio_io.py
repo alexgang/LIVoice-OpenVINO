@@ -34,7 +34,7 @@ class _WAVEFORMATEX(ctypes.Structure):
 
 class _WAVEHDR(ctypes.Structure):
     _fields_ = [
-        ('lpData', ctypes.c_char_p),
+        ('lpData', ctypes.c_void_p),
         ('dwBufferLength', ctypes.c_uint32),
         ('dwBytesRecorded', ctypes.c_uint32),
         ('dwUser', ctypes.c_size_t),
@@ -61,6 +61,53 @@ WAVE_FORMAT_PCM = 1
 WAVE_MAPPER = 0xFFFFFFFF
 WHDR_DONE = 0x00000001
 CALLBACK_NULL = 0x00000000
+
+_WINMM_CONFIGURED = False
+
+
+def _configure_winmm(winmm):
+    """Declare explicit ctypes signatures for 64-bit pointer safety."""
+    global _WINMM_CONFIGURED
+    if _WINMM_CONFIGURED:
+        return
+    u32 = ctypes.c_uint32
+    vp = ctypes.c_void_p
+    size_t = ctypes.c_size_t
+    p_hdr = ctypes.POINTER(_WAVEHDR)
+    p_fmt = ctypes.POINTER(_WAVEFORMATEX)
+    winmm.waveInGetNumDevs.argtypes = []
+    winmm.waveInGetNumDevs.restype = u32
+    winmm.waveInGetDevCapsW.argtypes = [size_t, ctypes.POINTER(_WAVEINCAPSW), u32]
+    winmm.waveInGetDevCapsW.restype = u32
+    winmm.waveInOpen.argtypes = [ctypes.POINTER(vp), u32, p_fmt, size_t, size_t, u32]
+    winmm.waveInOpen.restype = u32
+    winmm.waveInPrepareHeader.argtypes = [vp, p_hdr, u32]
+    winmm.waveInPrepareHeader.restype = u32
+    winmm.waveInAddBuffer.argtypes = [vp, p_hdr, u32]
+    winmm.waveInAddBuffer.restype = u32
+    winmm.waveInStart.argtypes = [vp]
+    winmm.waveInStart.restype = u32
+    winmm.waveInStop.argtypes = [vp]
+    winmm.waveInStop.restype = u32
+    winmm.waveInReset.argtypes = [vp]
+    winmm.waveInReset.restype = u32
+    winmm.waveInUnprepareHeader.argtypes = [vp, p_hdr, u32]
+    winmm.waveInUnprepareHeader.restype = u32
+    winmm.waveInClose.argtypes = [vp]
+    winmm.waveInClose.restype = u32
+    winmm.waveOutOpen.argtypes = [ctypes.POINTER(vp), u32, p_fmt, size_t, size_t, u32]
+    winmm.waveOutOpen.restype = u32
+    winmm.waveOutPrepareHeader.argtypes = [vp, p_hdr, u32]
+    winmm.waveOutPrepareHeader.restype = u32
+    winmm.waveOutWrite.argtypes = [vp, p_hdr, u32]
+    winmm.waveOutWrite.restype = u32
+    winmm.waveOutReset.argtypes = [vp]
+    winmm.waveOutReset.restype = u32
+    winmm.waveOutUnprepareHeader.argtypes = [vp, p_hdr, u32]
+    winmm.waveOutUnprepareHeader.restype = u32
+    winmm.waveOutClose.argtypes = [vp]
+    winmm.waveOutClose.restype = u32
+    _WINMM_CONFIGURED = True
 
 
 def _make_pcm_fmt(sr: int, channels: int = 1, bits: int = 16) -> _WAVEFORMATEX:
@@ -91,6 +138,7 @@ def list_input_devices() -> List[dict]:
         return out
     try:
         winmm = ctypes.windll.winmm
+        _configure_winmm(winmm)
         n = int(winmm.waveInGetNumDevs())
         caps = _WAVEINCAPSW()
         for i in range(n):
@@ -132,6 +180,7 @@ class WinMMMicCapture:
 
     def _run(self):
         winmm = ctypes.windll.winmm
+        _configure_winmm(winmm)
         fmt = _make_pcm_fmt(self.sample_rate, 1, 16)
         dev = WAVE_MAPPER if self.device_id < 0 else self.device_id
         hwi = ctypes.c_void_p()
@@ -143,7 +192,7 @@ class WinMMMicCapture:
         hdrs = []
         for b in raw_bufs:
             h = _WAVEHDR()
-            h.lpData = ctypes.cast(b, ctypes.c_char_p)
+            h.lpData = ctypes.addressof(b)
             h.dwBufferLength = self.buf_bytes
             winmm.waveInPrepareHeader(hwi, ctypes.byref(h), ctypes.sizeof(h))
             winmm.waveInAddBuffer(hwi, ctypes.byref(h), ctypes.sizeof(h))
@@ -189,6 +238,9 @@ class WinMMPCMPlayer:
         self._thread: Optional[threading.Thread] = None
         self._wav: Optional[wave.Wave_write] = None
         self._running = False
+        self._drain_on_stop = True
+        self._max_drain_sec = 30.0
+        self._abort_evt = threading.Event()
 
     def set_volume(self, volume: float):
         self.volume = max(0.0, min(2.0, float(volume)))
@@ -196,9 +248,16 @@ class WinMMPCMPlayer:
     def set_muted(self, muted: bool):
         self.muted = bool(muted)
 
+    def abort(self):
+        """Interrupt any in-progress tail drain immediately."""
+        self._drain_on_stop = False
+        self._abort_evt.set()
+
     def start(self):
         if self._running:
             return
+        self._abort_evt.clear()
+        self._drain_on_stop = True
         self._running = True
         if self.wav_path:
             wf = wave.open(self.wav_path, 'wb')
@@ -227,16 +286,26 @@ class WinMMPCMPlayer:
             except queue.Full:
                 pass
 
-    def stop(self):
-        if not self._running:
+    def stop(self, drain: bool = True, max_drain_sec: float = 30.0):
+        if not self._running and self._thread is None and self._wav is None:
             return
         self._running = False
+        self._drain_on_stop = bool(drain)
+        self._max_drain_sec = max(1.0, float(max_drain_sec))
+        if not drain:
+            self._abort_evt.set()
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
         if self._thread is not None:
             try:
-                self._q.put(None, timeout=1.0)
+                self._q.put(None, timeout=2.0)
             except Exception:                               # noqa: BLE001
                 pass
-            self._thread.join(timeout=3.0)
+            join_timeout = (self._max_drain_sec + 3.0) if drain else 3.0
+            self._thread.join(timeout=join_timeout)
             self._thread = None
         if self._wav is not None:
             try:
@@ -247,6 +316,7 @@ class WinMMPCMPlayer:
 
     def _run(self):
         winmm = ctypes.windll.winmm
+        _configure_winmm(winmm)
         fmt = _make_pcm_fmt(self.sample_rate, 1, 16)
         hwo = ctypes.c_void_p()
         rc = winmm.waveOutOpen(ctypes.byref(hwo), WAVE_MAPPER, ctypes.byref(fmt), 0, 0, CALLBACK_NULL)
@@ -256,38 +326,43 @@ class WinMMPCMPlayer:
         try:
             while True:
                 item = self._q.get()
-                # Reclaim completed headers
                 still = []
-                for h, b in inflight:
+                for h, b, n in inflight:
                     if h.dwFlags & WHDR_DONE:
                         winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
                     else:
-                        still.append((h, b))
+                        still.append((h, b, n))
                 inflight = still
                 if item is None:
                     break
+                if self._abort_evt.is_set():
+                    continue
                 b = ctypes.create_string_buffer(item, len(item))
                 h = _WAVEHDR()
-                h.lpData = ctypes.cast(b, ctypes.c_char_p)
+                h.lpData = ctypes.addressof(b)
                 h.dwBufferLength = len(item)
                 winmm.waveOutPrepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
                 winmm.waveOutWrite(hwo, ctypes.byref(h), ctypes.sizeof(h))
-                inflight.append((h, b))
-            # Wait briefly for tail playback to drain
-            t_end = time.perf_counter() + 2.0
-            while inflight and time.perf_counter() < t_end:
-                still = []
-                for h, b in inflight:
-                    if h.dwFlags & WHDR_DONE:
-                        winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
-                    else:
-                        still.append((h, b))
-                inflight = still
-                if inflight:
-                    time.sleep(0.02)
+                inflight.append((h, b, len(item)))
+            # Drain all queued tail audio naturally on EOF unless aborted.
+            if self._drain_on_stop and not self._abort_evt.is_set() and inflight:
+                inflight_sec = sum(n for _h, _b, n in inflight) / float(self.sample_rate * 2)
+                wait_sec = min(self._max_drain_sec, max(2.0, inflight_sec + 2.0))
+                t_end = time.perf_counter() + wait_sec
+                while inflight and not self._abort_evt.is_set() and time.perf_counter() < t_end:
+                    still = []
+                    for h, b, n in inflight:
+                        if h.dwFlags & WHDR_DONE:
+                            winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
+                        else:
+                            still.append((h, b, n))
+                    inflight = still
+                    if inflight:
+                        time.sleep(0.02)
         finally:
-            winmm.waveOutReset(hwo)
-            for h, _b in inflight:
+            if inflight or self._abort_evt.is_set():
+                winmm.waveOutReset(hwo)
+            for h, _b, _n in inflight:
                 winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
             winmm.waveOutClose(hwo)
 

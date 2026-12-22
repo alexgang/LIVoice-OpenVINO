@@ -381,3 +381,150 @@ def test_talker_npu_uses_static_lens():
     assert _talker_lens_for_device({'dyn_len': 16}, 'GPU.0') == ('dyn',)
     assert _talker_lens_for_device({'dyn_len': 16}, 'CPU') == ('dyn',)
     assert _talker_lens_for_device({'dyn_len': 0}, 'GPU.0') is None
+
+
+def test_talker_collapse_guard_and_stream_generate():
+    import types
+    import torch
+    from runtime.patch import (
+        _OVHostTalker,
+        _adaptive_talker_cap,
+        _detect_talker_collapse,
+    )
+
+    assert _adaptive_talker_cap(0, 750) == 750
+    assert _adaptive_talker_cap(1, 750) == 56
+    assert _adaptive_talker_cap(10, 750) == 160
+    assert _adaptive_talker_cap(100, 750) == 750
+
+    # Normal diverse sequence passes
+    assert _detect_talker_collapse(list(range(40)), 40, 5, 104) is None
+    # RAS-masked droning collapse: distinct post-RAS tokens, high fallback & repeat mass
+    normal_ras = [(False, 0.08)] * 14 + [(True, 0.20)] * 4
+    assert _detect_talker_collapse(list(range(17)), 17, 10, 160, ras_history=normal_ras) is None
+    collapse_ras = [(True, 0.65)] * 10 + [(False, 0.50)] * 8
+    assert _detect_talker_collapse(list(range(17)), 17, 10, 160, ras_history=collapse_ras) == 'ras_collapse'
+    # Single-token stall: 12 identical tokens at n >= 15
+    assert _detect_talker_collapse([1, 2, 3] + [7] * 11, 7, 5, 104) == 'repeat_stall'
+    # Periodic stutter loop (period 2 & period 4 repeated 4x)
+    assert _detect_talker_collapse([10, 20] * 3 + [10], 20, 5, 104) == 'repeat_loop'
+    assert _detect_talker_collapse([1, 2, 3, 4] * 3 + [1, 2, 3], 4, 5, 104) == 'repeat_loop'
+    # Low diversity over last 32 tokens (< 0.30 -> <= 9 unique), non-periodic
+    low_div = [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0,
+               0, 2, 4, 6, 1, 3, 5, 7, 7, 5, 3, 1, 6, 4, 2]
+    assert _detect_talker_collapse(low_div, 0, 5, 104) == 'low_diversity'
+    # Over-stretched low-diversity tail
+    stretch = list(range(60)) + ([100, 101, 102, 103, 104, 105, 106, 107, 108, 109] * 2) + [100, 101, 102]
+    assert _detect_talker_collapse(stretch, 103, 2, 120) == 'stretch_collapse'
+    # Adaptive cap
+    assert _detect_talker_collapse(list(range(64)), 64, 1, 64) == 'ratio_cap'
+
+    # End-to-end _OVHostTalker.stream_generate with fake graph forcing token 7 forever
+    cfg = types.SimpleNamespace(
+        talker_sos_token=6561,
+        talker_eos_token=6562,
+        talker_task_token=6563,
+        talker_fill_token=6564,
+        speech_token_size=6561,
+        talker_vocab_size=6565,
+    )
+    tk_emb = torch.zeros(6565, 8, dtype=torch.float32)
+    tk_head = torch.zeros(6565, 8, dtype=torch.float32)
+    tk_head[7, 0] = 50.0
+    talker = _OVHostTalker(cfg, tk_emb, tk_head)
+
+    class _FakeGraph:
+        def prefill(self, x):
+            out = torch.zeros(1, x.size(1), 8, dtype=torch.float32)
+            out[..., 0] = 1.0
+            return out
+
+        def step(self, x):
+            return self.prefill(x)
+
+    state = types.SimpleNamespace(
+        dtype=torch.float32,
+        device=torch.device('cpu'),
+        pending=talker.sos_embed(),
+        graph=_FakeGraph(),
+        past_key_values=None,
+        decoded=[],
+        cond_consumed=0,
+        n_seg=0,
+        n_fill=0,
+        n_segcap=0,
+        seg_lens=[],
+        finished=False,
+        last_stop_reason=None,
+        guard_stop_reason=None,
+    )
+    cond = torch.zeros(1, 3, 8, dtype=torch.float32)
+    toks = list(talker.stream_generate(state, cond_chunk=cond, max_speech_tokens=200, top_k=1, tau_r=1.0))
+    assert state.last_stop_reason == 'fill'
+    assert state.guard_stop_reason == 'repeat_stall'
+    assert state.n_fill == 1
+    assert state.pending is None
+    assert len(toks) == 14
+    assert len(state.decoded) == 14
+    assert state.seg_lens == [14]
+
+    # Natural fill_token stop leaves guard_stop_reason as None
+    tk_head2 = torch.zeros(6565, 8, dtype=torch.float32)
+    tk_head2[6564, 0] = 50.0
+    talker2 = _OVHostTalker(cfg, tk_emb, tk_head2)
+    state2 = types.SimpleNamespace(
+        dtype=torch.float32,
+        device=torch.device('cpu'),
+        pending=talker2.sos_embed(),
+        graph=_FakeGraph(),
+        past_key_values=None,
+        decoded=[],
+        cond_consumed=0,
+        n_seg=0,
+        n_fill=0,
+        n_segcap=0,
+        seg_lens=[],
+        finished=False,
+        last_stop_reason=None,
+        guard_stop_reason=None,
+    )
+    toks2 = list(talker2.stream_generate(state2, cond_chunk=cond, max_speech_tokens=200, top_k=1, tau_r=1.0))
+    assert toks2 == []
+    assert state2.last_stop_reason == 'fill'
+    assert state2.guard_stop_reason is None
+    assert state2.n_fill == 1
+
+
+def test_winmm_player_wavehdr_and_drain_stop(tmp_path):
+    import ctypes
+    from app.audio_io import _WAVEHDR, WinMMPCMPlayer
+
+    assert _WAVEHDR._fields_[0] == ('lpData', ctypes.c_void_p)
+
+    samples = (np.sin(2 * np.pi * 440 * np.arange(2400) / 24000) * 0.2).astype(np.float32)
+    for drain in (True, False):
+        out_wav = tmp_path / f'out_drain_{int(drain)}.wav'
+        pl = WinMMPCMPlayer(sample_rate=24000, muted=True, wav_path=str(out_wav))
+        pl.start()
+        pl.write(samples)
+        pl.stop(drain=drain)
+        assert out_wav.is_file()
+        with wave.open(str(out_wav), 'rb') as wf:
+            assert wf.getframerate() == 24000
+            assert wf.getnframes() == samples.size
+
+
+def test_ov_stream_handle_fade_and_silence_finish_helpers():
+    from runtime.patch import _FADE_IN_24K, _dual_thinker_limits
+
+    assert _FADE_IN_24K.size == 240
+    assert _FADE_IN_24K.dtype == np.float32
+    assert float(_FADE_IN_24K[0]) == pytest.approx(0.0, abs=1e-6)
+    assert float(_FADE_IN_24K[-1]) == pytest.approx(1.0, abs=1e-6)
+    assert np.all(np.diff(_FADE_IN_24K) >= -1e-7)
+
+    assert _dual_thinker_limits(2048) == {}
+    lim = _dual_thinker_limits(1024)
+    assert 0 < lim['start_soft'] <= lim['start_hard'] < lim['switch_hard'] <= 1024
+    assert lim['start_soft'] < lim['switch_soft'] <= lim['switch_hard']
+    assert lim['min_context'] > 0
