@@ -38,6 +38,8 @@ from app.audio_io import (  # noqa: E402
 from runtime.device_config import (  # noqa: E402
     CHUNK_OPTIONS,
     CORE_TYPES,
+    CUSTOM_PRESET_KEY,
+    CUSTOM_PRESET_LABEL,
     DIRECTIONS,
     PRESETS,
     STAGES,
@@ -51,13 +53,11 @@ from runtime.device_config import (  # noqa: E402
 
 
 def _format_dev_label(dev: dict) -> str:
+    if dev.get('label'):
+        return str(dev['label'])
     did = dev['id']
     name = dev.get('name') or did
     return f'{did} — {name}' if name != did else did
-
-
-def _parse_dev_id(label: str) -> str:
-    return label.split(' — ', 1)[0].strip()
 
 
 class FloatingCaptionWindow:
@@ -114,6 +114,7 @@ class LIVoiceDesktopApp:
         self.avail_ids = [d['id'] for d in self.avail_devices]
         self.dev_labels = [_format_dev_label(d) for d in self.avail_devices]
         self.dev_id_to_label = {d['id']: _format_dev_label(d) for d in self.avail_devices}
+        self.dev_label_to_id = {_format_dev_label(d): d['id'] for d in self.avail_devices}
 
         self.cfg, self.warnings = load_config(available_ids=self.avail_ids)
         self.engine = None
@@ -174,9 +175,13 @@ class LIVoiceDesktopApp:
             self.root.after(200, self._toggle_bridge_on)
 
     def _preset_label(self, key: str) -> str:
+        if key == CUSTOM_PRESET_KEY:
+            return CUSTOM_PRESET_LABEL
         return PRESETS.get(key, PRESETS['panther_lake_optimal'])['label']
 
     def _preset_key_from_label(self, label: str) -> Optional[str]:
+        if label == CUSTOM_PRESET_LABEL:
+            return CUSTOM_PRESET_KEY
         for k, v in PRESETS.items():
             if v['label'] == label:
                 return k
@@ -193,9 +198,9 @@ class LIVoiceDesktopApp:
         preset_cb = ttk.Combobox(
             top,
             textvariable=self.preset_var,
-            values=[v['label'] for v in PRESETS.values()],
+            values=[v['label'] for v in PRESETS.values()] + [CUSTOM_PRESET_LABEL],
             state='readonly',
-            width=26,
+            width=28,
         )
         preset_cb.pack(side='left', padx=(4, 12))
         preset_cb.bind('<<ComboboxSelected>>', self._on_preset_selected)
@@ -206,7 +211,7 @@ class LIVoiceDesktopApp:
         ttk.Label(top, textvariable=self.status_var, foreground='#0369A1', font=('Microsoft YaHei UI', 9, 'bold')).pack(side='right', padx=6)
 
         # Row 2: 5-module device config panel
-        dev_box = ttk.LabelFrame(self.root, text='各模块推理设备配置 (Encoder / Thinker / Talker / Flow / HiFT)', padding=8)
+        dev_box = ttk.LabelFrame(self.root, text='5 模块推理设备配置 — 每个模块均可独立选择 NPU / iGPU / CPU', padding=8)
         dev_box.pack(fill='x', **pad)
 
         grid_f = ttk.Frame(dev_box)
@@ -323,7 +328,10 @@ class LIVoiceDesktopApp:
     # ------------------------------------------------------------------ Config helpers
     def collect_config(self) -> dict:
         cfg = dict(self.cfg)
-        cfg['devices'] = {s: _parse_dev_id(self.stage_vars[s].get()) for s in STAGES}
+        cfg['devices'] = {
+            s: self.dev_label_to_id.get(self.stage_vars[s].get(), self.stage_vars[s].get().split(' ', 1)[0])
+            for s in STAGES
+        }
         cfg['encoder_core_type'] = self.enc_core_var.get()
         cfg['hift_core_type'] = self.hift_core_var.get()
         cfg['hift_async'] = bool(self.hift_async_var.get())
@@ -372,7 +380,7 @@ class LIVoiceDesktopApp:
 
     def _on_preset_selected(self, _ev=None):
         key = self._preset_key_from_label(self.preset_var.get())
-        if not key:
+        if not key or key == CUSTOM_PRESET_KEY:
             return
         self.cfg = apply_preset(self.collect_config(), key)
         self._apply_cfg_to_vars(self.cfg)
@@ -384,6 +392,14 @@ class LIVoiceDesktopApp:
             available_ids=self.avail_ids,
             ir_root=None if self.mock_var.get() else os.path.join(ROOT, 'ir'),
         )
+        matched = resolved.get('preset', CUSTOM_PRESET_KEY)
+        want_label = self._preset_label(matched)
+        if self.preset_var.get() != want_label:
+            self._suppress_trace = True
+            try:
+                self.preset_var.set(want_label)
+            finally:
+                self._suppress_trace = False
         if warns:
             self.warn_var.set('⚠ ' + '；'.join(warns))
             self.warn_lbl.configure(foreground='#B45309')

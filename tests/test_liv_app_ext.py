@@ -38,19 +38,52 @@ def test_device_config_presets_validate_and_persist(tmp_path):
     assert cfg_cpu['preset'] == 'cpu_only'
     assert all(v == 'CPU' for v in cfg_cpu['devices'].values())
 
-    # Invalid placements must safely fall back with warnings
-    bad = {
-        'devices': {'encoder': 'GPU.9', 'thinker': 'NPU', 'talker': 'NPU', 'flow': 'NPU', 'hift': 'NPU'},
+    # Probe devices filters out dGPU by default and orders NPU / iGPU / CPU cleanly
+    class _FakeCore:
+        available_devices = ['CPU', 'GPU.0', 'GPU.1', 'NPU']
+
+        def get_property(self, dev, prop):
+            return {
+                'CPU': 'Intel(R) Core(TM) Ultra 7 356H',
+                'GPU.0': 'Intel(R) Graphics (iGPU)',
+                'GPU.1': 'NVIDIA GeForce RTX 5050 Laptop GPU (dGPU)',
+                'NPU': 'Intel(R) AI Boost',
+            }[dev]
+
+    probed = dc.probe_devices(core=_FakeCore())
+    assert [d['id'] for d in probed] == ['NPU', 'GPU.0', 'CPU']
+    assert [d['short_type'] for d in probed] == ['NPU', 'iGPU', 'CPU']
+    assert probed[1]['label'].startswith('iGPU [GPU.0]')
+    assert len(dc.probe_devices(core=_FakeCore(), include_dgpu=True)) == 4
+
+    # EVERY module can be freely configured to NPU, GPU.0, or CPU without forced override
+    for target in ('NPU', 'GPU.0', 'CPU'):
+        custom_devs = {s: target for s in dc.STAGES}
+        res_t, _ = dc.validate_config({'devices': custom_devs}, available_ids=['NPU', 'GPU.0', 'CPU'])
+        assert res_t['devices'] == custom_devs, f'forced override for {target}: {res_t["devices"]}'
+
+    # Mixed custom config emits advisory tips but preserves every chosen device & sets preset=custom
+    mixed = {
+        'devices': {'encoder': 'NPU', 'thinker': 'GPU.0', 'talker': 'NPU', 'flow': 'NPU', 'hift': 'GPU.0'},
         'encoder_core_type': 'BAD',
         'chunk_ms': 999,
     }
-    res, warns = dc.validate_config(bad, available_ids=['CPU', 'GPU.0', 'NPU'])
+    res_m, warns_m = dc.validate_config(mixed, available_ids=['CPU', 'GPU.0', 'NPU'])
+    assert res_m['devices'] == mixed['devices']
+    assert res_m['preset'] == 'custom'
+    assert res_m['encoder_core_type'] == 'ANY_CORE'
+    assert res_m['chunk_ms'] == 2560
+    assert len(warns_m) >= 5
+
+    # Physically absent devices still fall back safely
+    absent = {
+        'devices': {'encoder': 'GPU.9', 'thinker': 'NPU', 'talker': 'NPU', 'flow': 'GPU.0', 'hift': 'CPU'},
+    }
+    res, warns = dc.validate_config(absent, available_ids=['CPU', 'GPU.0'])
     assert res['devices']['encoder'] == 'CPU'
-    assert res['devices']['flow'] == 'GPU.0'
-    assert res['devices']['hift'] == 'CPU'
-    assert res['encoder_core_type'] == 'ANY_CORE'
-    assert res['chunk_ms'] == 2560
-    assert len(warns) >= 4
+    assert res['devices']['thinker'] == 'GPU.0'
+    assert res['devices']['talker'] == 'GPU.0'
+    assert len(warns) >= 3
 
     # Save & load round-trip
     p = tmp_path / 'cfg.json'
@@ -118,7 +151,14 @@ def test_bridge_http_and_websocket_roundtrip():
                 assert len(d['available_devices']) >= 1
 
                 r = await client.post('/api/config', json={
-                    'devices': {'encoder': 'CPU', 'hift': 'CPU'},
+                    'preset': 'custom',
+                    'devices': {
+                        'encoder': 'NPU',
+                        'thinker': 'GPU.0',
+                        'talker': 'CPU',
+                        'flow': 'GPU.0',
+                        'hift': 'CPU',
+                    },
                     'encoder_core_type': 'ECORE_ONLY',
                     'hift_core_type': 'PCORE_ONLY',
                     'chunk_ms': 2560,
@@ -127,6 +167,15 @@ def test_bridge_http_and_websocket_roundtrip():
                 upd = await r.json()
                 assert upd['ok'] is True
                 assert upd['config']['encoder_core_type'] == 'ECORE_ONLY'
+                if all(x in {dev['id'] for dev in d['available_devices']} for x in ('NPU', 'GPU.0', 'CPU')):
+                    assert upd['config']['devices'] == {
+                        'encoder': 'NPU',
+                        'thinker': 'GPU.0',
+                        'talker': 'CPU',
+                        'flow': 'GPU.0',
+                        'hift': 'CPU',
+                    }
+                    assert upd['config']['preset'] == 'custom'
 
                 async with client.ws_connect('/ws') as ws:
                     await ws.send_str(json.dumps({'event': 'start', 'direction': 'zh2en', 'chunk_ms': 2560}))

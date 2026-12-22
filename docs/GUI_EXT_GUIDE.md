@@ -14,13 +14,15 @@ app\launch_gui.bat
 
 ### 桌面端主要功能
 - **硬件预设**：一键切换 `Panther Lake 最优 (推荐)`、`集显 + CPU (无 NPU 机型)`、`全 CPU 兼容模式`。
-- **5 模块独立设备配置**：
-  - `Encoder (Voxtral)`：可选设备 + CPU 核类型（推荐 `ECORE_ONLY`）
-  - `Thinker (Qwen3.5-4B)`：可选设备 + `NPU Turbo`
-  - `Talker (0.6B)`：可选设备 + `GPU 高优先级`
-  - `Flow (CosyVoice3 DiT)`：可选设备 + `Flow 上下文(s)`（推荐 `7.4`）
-  - `HiFT (声码器)`：可选设备 + CPU 核类型（推荐 `PCORE_ONLY`）+ `异步 HiFT`
-- **即时校验与安全回退**：选择不支持的组合（如 Flow/HiFT 放 NPU）会立即提示并自动回退到可用设备。
+- **5 模块自由选择 NPU / iGPU / CPU**：
+  - 默认自动过滤独显（如 `GPU.1` / NVIDIA），在下拉菜单中统一展示 `NPU` / `iGPU [GPU.0]` / `CPU`；
+  - `Encoder (Voxtral)`：自由选择 `NPU` / `iGPU` / `CPU` + CPU 核类型（推荐 `ECORE_ONLY`）
+  - `Thinker (Qwen3.5-4B)`：自由选择 `NPU` / `iGPU` / `CPU` + `NPU Turbo`
+  - `Talker (0.6B)`：自由选择 `NPU` / `iGPU` / `CPU` + `GPU 高优先级`
+  - `Flow (CosyVoice3 DiT)`：自由选择 `NPU` / `iGPU` / `CPU` + `Flow 上下文(s)`（推荐 `7.4`）
+  - `HiFT (声码器)`：自由选择 `NPU` / `iGPU` / `CPU` + CPU 核类型（推荐 `PCORE_ONLY`）+ `异步 HiFT`
+  - 手动调整任意模块后，预设自动切换为 `自定义组合 (NPU / iGPU / CPU)`。
+- **非阻塞提示与运行时安全回退**：系统**不会**强制改写用户在本机可用设备上的选择；对实验性或高耗时组合（如 Flow/HiFT/Talker 放 NPU、HiFT 放 iGPU）仅给出提示，仅在目标设备物理不存在或运行时编译失败时才自动回退。
 - **音频输入/输出**：支持零依赖 Windows 麦克风实时采音（WinMM）、本地 `.wav/.flac` 实时/快速回放、24 kHz 扬声器播放、音量调节与输出 WAV 保存。
 - **悬浮置顶字幕窗**：支持字号调节与实时滚动显示。
 - **共享浏览器插件桥接**：勾选「启用浏览器插件 WS 桥接」即可复用同一个已加载引擎服务 Edge/Chrome 插件。
@@ -54,6 +56,6 @@ app\launch_bridge.bat --mock       # 无权重演示模式
 配置文件默认持久化至 `%LOCALAPPDATA%\LIVoiceOV\config.json`（桌面 GUI 与浏览器插件共用同一份配置）。
 
 ## 4. 注意事项
-- HiFT 在 GPU 上会强制使用 `f32`（避开 Snake f16 NaN）；建议固定放 CPU + `PCORE_ONLY`。
-- Flow 与 HiFT 不支持 NPU（系统会自动回退）。
+- HiFT 在 iGPU 上会强制使用 `f32`（避开 Snake f16 NaN）；建议默认放 CPU + `PCORE_ONLY`。
+- Flow / HiFT / Talker 放 NPU 仅给出非阻塞提示；若实际编译或推理异常，运行时会自动回退至 iGPU/CPU。
 - 同一时间仅允许一个会话连接桥接服务；运行期间切换设备会返回 HTTP `409`，请先停止会话后再应用新配置。

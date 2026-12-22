@@ -88,24 +88,70 @@ PRESETS: Dict[str, dict] = {
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def probe_devices(core=None) -> List[dict]:
-    """Return available OpenVINO devices as [{'id': 'CPU', 'name': '...'}, ...]."""
+CUSTOM_PRESET_KEY = 'custom'
+CUSTOM_PRESET_LABEL = '自定义组合 (NPU / iGPU / CPU)'
+
+_DGPU_KEYWORDS = ('dgpu', 'nvidia', 'rtx', 'gtx', 'geforce', 'radeon rx')
+
+
+def _format_device_entry(dev_id: str, name: str) -> dict:
+    du = dev_id.upper()
+    if du.startswith('NPU'):
+        short_type = 'NPU'
+        label = f'NPU ({name})' if name != dev_id else 'NPU'
+    elif du.startswith('GPU'):
+        short_type = 'iGPU'
+        label = f'iGPU [{dev_id}] ({name})' if name != dev_id else f'iGPU [{dev_id}]'
+    elif du == 'CPU':
+        short_type = 'CPU'
+        label = f'CPU ({name})' if name != dev_id else 'CPU'
+    else:
+        short_type = dev_id
+        label = f'{dev_id} ({name})' if name != dev_id else dev_id
+    return {'id': dev_id, 'name': name, 'short_type': short_type, 'label': label}
+
+
+def _device_sort_key(entry: dict) -> tuple:
+    st = entry.get('short_type', '')
+    order = {'NPU': 0, 'iGPU': 1, 'CPU': 2}.get(st, 3)
+    return (order, entry['id'])
+
+
+def _is_dgpu(dev_id: str, name: str, all_ids: List[str]) -> bool:
+    low = (name or '').lower()
+    if any(kw in low for kw in _DGPU_KEYWORDS):
+        return True
+    if dev_id.upper().startswith('GPU.') and dev_id.upper() != 'GPU.0' and 'GPU.0' in [x.upper() for x in all_ids]:
+        return True
+    return False
+
+
+def probe_devices(core=None, include_dgpu: bool = False) -> List[dict]:
+    """Return available OpenVINO devices as [{'id', 'name', 'short_type', 'label'}, ...].
+
+    Discrete GPUs (e.g. GPU.1 / NVIDIA RTX) are filtered out by default so users
+    choose cleanly among NPU / iGPU (GPU.0) / CPU.
+    """
     try:
         if core is None:
             import openvino as ov
             core = ov.Core()
+        raw_ids = [str(d) for d in core.available_devices]
         devs = []
-        for d in core.available_devices:
+        for d in raw_ids:
             try:
                 name = str(core.get_property(d, 'FULL_DEVICE_NAME'))
             except Exception:                               # noqa: BLE001
                 name = d
-            devs.append({'id': str(d), 'name': name})
+            if not include_dgpu and _is_dgpu(d, name, raw_ids):
+                continue
+            devs.append(_format_device_entry(d, name))
         if devs:
+            devs.sort(key=_device_sort_key)
             return devs
     except Exception:                                       # noqa: BLE001
         pass
-    return [{'id': 'CPU', 'name': 'CPU (Fallback)'}]
+    return [_format_device_entry('CPU', 'CPU (Fallback)')]
 
 
 def default_config(available_ids: Optional[List[str]] = None) -> dict:
@@ -243,7 +289,8 @@ def validate_config(cfg: Optional[dict], available_ids: Optional[List[str]] = No
     out['gpu_keepalive_ms'] = max(0.0, float(out.get('gpu_keepalive_ms') or 0.0))
     out['gpu_keepalive_guard_ms'] = max(0.0, float(out.get('gpu_keepalive_guard_ms') or 120.0))
 
-    # Validate each stage device against availability & known hardware rules
+    # Validate each stage device against availability; keep user's NPU/iGPU/CPU choice
+    # when the device is present and emit non-blocking advisory tips for experimental combos.
     fallback_gpu = 'GPU.0' if 'GPU.0' in avail else next((d for d in avail_list if d.startswith('GPU')), None)
     for stage in STAGES:
         dev = str(out['devices'].get(stage) or 'CPU')
@@ -253,17 +300,20 @@ def validate_config(cfg: Optional[dict], available_ids: Optional[List[str]] = No
             dev = fb
         du = dev.upper()
         if stage == 'flow' and du.startswith('NPU'):
-            fb = fallback_gpu or 'CPU'
-            warnings.append(f'Flow 不支持 NPU（编译超时），已自动回退至 {fb}')
-            dev = fb
+            warnings.append('提示：Flow 在 NPU 编译耗时较长（超过 25 分钟），如编译失败将自动回退 iGPU/CPU')
         elif stage == 'hift' and du.startswith('NPU'):
-            warnings.append('HiFT 不支持 NPU，已自动回退至 CPU')
-            dev = 'CPU'
+            warnings.append('提示：HiFT 在 NPU 暂未验证通过，如编译或推理异常将自动回退 CPU')
         elif stage == 'hift' and du.startswith('GPU'):
-            warnings.append('HiFT 在 GPU 上将强制使用 f32 精度（避开 Snake f16 NaN）；建议放 CPU + PCORE_ONLY')
+            warnings.append('提示：HiFT 在 iGPU 将强制使用 f32 精度（避开 Snake f16 NaN）')
         elif stage == 'talker' and du.startswith('NPU'):
-            warnings.append('Talker 在 NPU 上延迟较高（约 3075 ms/chunk），运行时自检失败会自动回退 GPU.0')
+            warnings.append('提示：Talker 在 NPU 延迟约 3075 ms/块，运行时自检异常将自动回退 iGPU')
         out['devices'][stage] = dev
+
+    matched_preset = next(
+        (k for k, p in PRESETS.items() if p['devices'] == out['devices']),
+        CUSTOM_PRESET_KEY,
+    )
+    out['preset'] = matched_preset
 
     # Non-fatal IR directory check
     if ir_root is not None:
@@ -302,13 +352,13 @@ def build_compile_configs(core, cfg: dict) -> Dict[str, dict]:
     for stage in STAGES:
         dev = str(devs.get(stage) or 'CPU')
         du = dev.upper()
-        turbo = bool(cfg.get('thinker_turbo', True)) if (stage == 'thinker' and du.startswith('NPU')) else False
+        turbo = bool(cfg.get('thinker_turbo', True)) if du.startswith('NPU') else False
         c, _ = compile_config(core, dev, turbo=turbo) if core is not None else ({'PERFORMANCE_HINT': 'LATENCY'}, {})
         if du.startswith('GPU') and cfg.get('gpu_high_priority', True):
             gp = _gpu_supported_props(core, dev) if core is not None else set()
             if not gp or 'GPU_HOST_TASK_PRIORITY' in gp:
                 c['GPU_HOST_TASK_PRIORITY'] = 'HIGH'
-        if du.startswith('CPU') and stage in ('flow', 'hift'):
+        if du.startswith('CPU') and stage in ('flow', 'hift', 'talker'):
             c['INFERENCE_PRECISION_HINT'] = 'f32'
         elif du.startswith('GPU') and stage == 'hift':
             c['INFERENCE_PRECISION_HINT'] = 'f32'

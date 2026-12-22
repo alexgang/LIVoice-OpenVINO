@@ -61,7 +61,7 @@ function fillSelectOptions(sel, items, selectedVal) {
   for (const it of items) {
     const opt = document.createElement('option');
     opt.value = it.id;
-    opt.textContent = it.name && it.name !== it.id ? `${it.id} (${it.name})` : it.id;
+    opt.textContent = it.label || (it.name && it.name !== it.id ? `${it.id} (${it.name})` : it.id);
     sel.appendChild(opt);
   }
   if (selectedVal) sel.value = selectedVal;
@@ -135,7 +135,9 @@ async function applyDeviceConfig() {
 }
 
 el('presetSelect').addEventListener('change', () => {
-  const p = lastPresets[el('presetSelect').value];
+  const key = el('presetSelect').value;
+  if (key === 'custom') return;
+  const p = lastPresets[key];
   if (!p) return;
   for (const s of STAGES) {
     if (p.devices && p.devices[s]) el(`dev_${s}`).value = p.devices[s];
@@ -145,6 +147,12 @@ el('presetSelect').addEventListener('change', () => {
   if (p.hift_async !== undefined) el('hiftAsync').checked = Boolean(p.hift_async);
   if (p.chunk_ms) el('chunkMs').value = String(p.chunk_ms);
 });
+
+for (const s of STAGES) {
+  el(`dev_${s}`).addEventListener('change', () => {
+    el('presetSelect').value = 'custom';
+  });
+}
 
 el('refreshDevBtn').addEventListener('click', fetchDevices);
 el('applyDevBtn').addEventListener('click', applyDeviceConfig);

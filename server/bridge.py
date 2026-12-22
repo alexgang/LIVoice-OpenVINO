@@ -48,6 +48,8 @@ if ROOT not in sys.path:
 from runtime.device_config import (  # noqa: E402
     CHUNK_OPTIONS,
     CORE_TYPES,
+    CUSTOM_PRESET_KEY,
+    CUSTOM_PRESET_LABEL,
     DIRECTIONS,
     PRESETS,
     STAGES,
@@ -74,9 +76,9 @@ def _merge_config_patch(current: dict, patch: dict) -> dict:
     if not isinstance(patch, dict):
         return out
     preset = patch.get('preset')
-    if preset and preset in PRESETS and 'devices' not in patch:
+    if preset and preset != CUSTOM_PRESET_KEY and preset in PRESETS and 'devices' not in patch:
         out = apply_preset(out, preset)
-    elif preset and preset in PRESETS:
+    elif preset and (preset == CUSTOM_PRESET_KEY or preset in PRESETS):
         out['preset'] = preset
     for k, v in patch.items():
         if k == 'devices' and isinstance(v, dict):
@@ -128,12 +130,15 @@ class BridgeApp:
             'stages': list(STAGES),
             'stage_labels': dict(STAGE_LABELS),
             'available_devices': st.get('available_devices') or [],
-            'presets': {k: {'label': v['label'], 'devices': v['devices'],
-                            'encoder_core_type': v['encoder_core_type'],
-                            'hift_core_type': v['hift_core_type'],
-                            'hift_async': v['hift_async'],
-                            'chunk_ms': v['chunk_ms']}
-                        for k, v in PRESETS.items()},
+            'presets': {
+                **{k: {'label': v['label'], 'devices': v['devices'],
+                       'encoder_core_type': v['encoder_core_type'],
+                       'hift_core_type': v['hift_core_type'],
+                       'hift_async': v['hift_async'],
+                       'chunk_ms': v['chunk_ms']}
+                   for k, v in PRESETS.items()},
+                CUSTOM_PRESET_KEY: {'label': CUSTOM_PRESET_LABEL},
+            },
             'core_types': list(CORE_TYPES),
             'directions': list(DIRECTIONS),
             'chunk_options': list(CHUNK_OPTIONS),

@@ -483,10 +483,28 @@ class OVLiveEngine:
             self._model.talker.decode_graph = _build_ov_talker_adapter(self._model.talker, self._ov_talker_comp)
             self._model._fuse_talker_condition = self._ov_bridge
         elif stage == 'flow':
-            self._ov_flow = OVFlow(ir_dir, device=device, config=ccfg, core=self.core, buckets='lazy')
+            try:
+                self._ov_flow = OVFlow(ir_dir, device=device, config=ccfg, core=self.core, buckets='lazy')
+            except Exception as exc:                        # noqa: BLE001
+                fb = 'GPU.0' if any(d['id'] == 'GPU.0' for d in self.available_devices) and device != 'GPU.0' else 'CPU'
+                msg = f'Flow 在 {device} 编译失败（{exc}），已自动回退至 {fb}'
+                self._log(msg)
+                self.warnings.append(msg)
+                fb_cfg = {'PERFORMANCE_HINT': 'LATENCY'} if fb != 'CPU' else {'PERFORMANCE_HINT': 'LATENCY', 'INFERENCE_PRECISION_HINT': 'f32'}
+                self._ov_flow = OVFlow(ir_dir, device=fb, config=fb_cfg, core=self.core, buckets='lazy')
+                device = fb
         elif stage == 'hift':
-            self._ov_hift = OVHiFT(ir_dir, self._torch_hift, device=device, config=ccfg, core=self.core,
-                                   buckets='lazy', on_nan='fallback')
+            try:
+                self._ov_hift = OVHiFT(ir_dir, self._torch_hift, device=device, config=ccfg, core=self.core,
+                                       buckets='lazy', on_nan='fallback')
+            except Exception as exc:                        # noqa: BLE001
+                msg = f'HiFT 在 {device} 编译失败（{exc}），已自动回退至 CPU'
+                self._log(msg)
+                self.warnings.append(msg)
+                fb_cfg = {'PERFORMANCE_HINT': 'LATENCY', 'INFERENCE_PRECISION_HINT': 'f32'}
+                self._ov_hift = OVHiFT(ir_dir, self._torch_hift, device='CPU', config=fb_cfg, core=self.core,
+                                       buckets='lazy', on_nan='fallback')
+                device = 'CPU'
         self.compile_sec[stage] = round(time.perf_counter() - t0, 2)
         self.active_devices[stage] = device
         self._log(f'  [{stage}] {device} 编译完成 ({self.compile_sec[stage]}s) <- {ir_dir}')
