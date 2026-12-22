@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>LIVoice-Simul 实时同传</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="title-row">
+      <span id="dot" class="dot"></span>
+      <h1>LIVoice-Simul 实时同传</h1>
+      <span id="statusText" class="badge">未连接</span>
+    </div>
+  </header>
+
+  <section class="card">
+    <label class="field">
+      <span>桥接服务</span>
+      <input id="bridgeUrl" type="text" value="http://127.0.0.1:8765" />
+    </label>
+    <div class="row2">
+      <label class="field">
+        <span>翻译方向</span>
+        <select id="direction">
+          <option value="en2zh">英 → 中</option>
+          <option value="zh2en">中 → 英</option>
+          <option value="zh2ja">中 → 日</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Chunk (ms)</span>
+        <select id="chunkMs">
+          <option value="2560">2560</option>
+          <option value="1920">1920</option>
+        </select>
+      </label>
+    </div>
+    <label class="field">
+      <span>原声压低：<b id="duckVal">-15 dB</b></span>
+      <input id="duckDb" type="range" min="-40" max="0" step="1" value="-15" />
+    </label>
+    <label class="field">
+      <span>配音音量：<b id="volVal">100%</b></span>
+      <input id="dubVolume" type="range" min="0" max="1.5" step="0.05" value="1.0" />
+    </label>
+    <label class="check-row">
+      <input id="subtitleEnabled" type="checkbox" checked />
+      <span>在视频页面显示悬浮译文字幕</span>
+    </label>
+    <div class="btn-row">
+      <button id="startBtn" class="primary">开始同传</button>
+      <button id="stopBtn" disabled>停止</button>
+    </div>
+  </section>
+
+  <details class="card" id="deviceDetails" open>
+    <summary>推理设备配置（5 模块独立可配）</summary>
+    <div class="dev-panel">
+      <div class="row2">
+        <label class="field">
+          <span>硬件预设</span>
+          <select id="presetSelect"></select>
+        </label>
+        <button id="refreshDevBtn" class="small">刷新设备</button>
+      </div>
+      <div class="stage-grid">
+        <label>Encoder <select id="dev_encoder"></select></label>
+        <label>Thinker <select id="dev_thinker"></select></label>
+        <label>Talker <select id="dev_talker"></select></label>
+        <label>Flow <select id="dev_flow"></select></label>
+        <label>HiFT <select id="dev_hift"></select></label>
+      </div>
+      <div class="row2">
+        <label class="field">
+          <span>Enc 核类型</span>
+          <select id="encoderCoreType">
+            <option value="ECORE_ONLY">ECORE_ONLY</option>
+            <option value="ANY_CORE">ANY_CORE</option>
+            <option value="PCORE_ONLY">PCORE_ONLY</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>HiFT 核类型</span>
+          <select id="hiftCoreType">
+            <option value="PCORE_ONLY">PCORE_ONLY</option>
+            <option value="ANY_CORE">ANY_CORE</option>
+            <option value="ECORE_ONLY">ECORE_ONLY</option>
+          </select>
+        </label>
+      </div>
+      <label class="check-row">
+        <input id="hiftAsync" type="checkbox" checked />
+        <span>异步 HiFT 声码器（与下一轮重叠）</span>
+      </label>
+      <button id="applyDevBtn" class="secondary full">应用设备配置</button>
+      <div id="devWarn" class="warn"></div>
+    </div>
+  </details>
+
+  <section class="card">
+    <div id="captionPreview" class="caption">等待同传译文…</div>
+    <div id="metricsBar" class="metrics">Enc — | Thinker — | Speech — | HiFT —</div>
+    <div id="errorBar" class="error"></div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

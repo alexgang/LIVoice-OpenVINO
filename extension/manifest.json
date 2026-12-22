@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "LIVoice-Simul 实时同声传译",
+  "version": "0.1.0",
+  "description": "抓取浏览器标签页音频，连接本机/局域网 LIVoice-Simul OpenVINO 端到端同传桥接，实时输出译文字幕与配音，并支持配置 5 个模块推理设备。",
+  "minimum_chrome_version": "116",
+  "background": {
+    "service_worker": "sw.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LIVoice-Simul 实时同传",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L",
+        "windows": "Ctrl+Shift+L"
+      },
+      "description": "打开 LIVoice-Simul 实时同传面板"
+    }
+  },
+  "permissions": [
+    "tabCapture",
+    "offscreen",
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
