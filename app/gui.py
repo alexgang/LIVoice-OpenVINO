@@ -150,6 +150,8 @@ class LIVoiceDesktopApp:
         self._running = False
         self._stopping = False
         self._stop_thread: Optional[threading.Thread] = None
+        self._audio_in_q: Optional['queue.Queue'] = None
+        self._infer_thread: Optional[threading.Thread] = None
         self._draining_player: Optional[WinMMPCMPlayer] = None
         self._busy_loading = False
         self._suppress_trace = False
@@ -558,12 +560,22 @@ class LIVoiceDesktopApp:
                 realtime=bool(self.realtime_var.get()),
             )
         self._running = True
+        self._audio_in_q = queue.Queue(maxsize=256)
+        self._infer_thread = threading.Thread(
+            target=self._infer_loop,
+            args=(self.session, self._audio_in_q),
+            name='liv-infer',
+            daemon=True,
+        )
+        self._infer_thread.start()
         try:
             self.source_runner.start()
         except Exception as exc:                            # noqa: BLE001
             self._running = False
             log_path = _write_gui_log(f'启动音频输入失败:\n{traceback.format_exc()}')
             sr, self.source_runner = self.source_runner, None
+            in_q, self._audio_in_q = self._audio_in_q, None
+            inf_t, self._infer_thread = self._infer_thread, None
             sess, self.session = self.session, None
             pl, self.player = self.player, None
             if sr is not None:
@@ -571,6 +583,13 @@ class LIVoiceDesktopApp:
                     sr.stop()
                 except Exception:                           # noqa: BLE001
                     pass
+            if in_q is not None:
+                try:
+                    in_q.put_nowait(None)
+                except queue.Full:
+                    pass
+            if inf_t is not None and inf_t.is_alive():
+                inf_t.join(timeout=3.0)
             if sess is not None:
                 try:
                     sess.close()
@@ -585,12 +604,50 @@ class LIVoiceDesktopApp:
         self.status_var.set('同传进行中…')
 
     def _push_audio(self, wav16):
-        if self.session is not None and self._running:
+        in_q = self._audio_in_q
+        if not self._running or in_q is None:
+            return
+        arr = np.asarray(wav16, dtype=np.float32).reshape(-1).copy()
+        if not arr.size:
+            return
+        try:
+            in_q.put_nowait(arr)
+        except queue.Full:
             try:
-                self.session.push_pcm(wav16)
+                in_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                in_q.put_nowait(arr)
+            except queue.Full:
+                pass
+
+    def _infer_loop(self, sess, in_q):
+        while True:
+            item = in_q.get()
+            if item is None:
+                break
+            batch = [item]
+            eof = False
+            while True:
+                try:
+                    nxt = in_q.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    eof = True
+                    break
+                batch.append(nxt)
+            wav16 = batch[0] if len(batch) == 1 else np.concatenate(batch)
+            try:
+                sess.push_pcm(wav16)
             except Exception as exc:                        # noqa: BLE001
-                log_path = _write_gui_log(f'推理异常:\n{traceback.format_exc()}')
-                self._ui_q.put(('session_error', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}'))
+                if self._running:
+                    log_path = _write_gui_log(f'推理异常:\n{traceback.format_exc()}')
+                    self._ui_q.put(('session_error', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}'))
+                break
+            if eof:
+                break
 
     def _on_session_pcm(self, pcm):
         if self.player is not None:
@@ -613,14 +670,34 @@ class LIVoiceDesktopApp:
         self.stop_btn.configure(state='normal' if drain else 'disabled')
         self.status_var.set('正在完成尾段合成与播放…' if drain else '正在停止…')
         sr, self.source_runner = self.source_runner, None
+        in_q, self._audio_in_q = self._audio_in_q, None
+        inf_t, self._infer_thread = self._infer_thread, None
         sess, self.session = self.session, None
         pl, self.player = self.player, None
         self._draining_player = pl if drain else None
 
         def _do_stop():
             try:
+                if not drain and sess is not None and hasattr(sess, 'request_abort'):
+                    try:
+                        sess.request_abort()
+                    except Exception:                       # noqa: BLE001
+                        pass
                 if sr is not None:
                     sr.stop()
+                if in_q is not None:
+                    if not drain:
+                        while True:
+                            try:
+                                in_q.get_nowait()
+                            except queue.Empty:
+                                break
+                    try:
+                        in_q.put(None, timeout=1.0)
+                    except Exception:                       # noqa: BLE001
+                        pass
+                if inf_t is not None and inf_t.is_alive() and inf_t is not threading.current_thread():
+                    inf_t.join(timeout=30.0 if drain else 5.0)
                 summary = None
                 if sess is not None:
                     try:

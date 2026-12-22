@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import os
+import queue
 import sys
 import threading
 import time
@@ -84,11 +85,11 @@ def _detect_talker_collapse(seg_tokens: List[int], next_token: int,
     """Detect runaway/repeating/RAS-masked Talker speech tokens before yielding next_token."""
     if len(seg_tokens) >= adaptive_cap:
         return 'ratio_cap'
-    if ras_history is not None and len(ras_history) >= 18:
-        win = ras_history[-18:]
-        fb_rate = sum(1 for fb, _rm in win if fb) / 18.0
-        rm_mean = sum(rm for _fb, rm in win) / 18.0
-        if fb_rate >= 0.50 and rm_mean >= 0.45:
+    if ras_history is not None and len(ras_history) >= 24 and len(seg_tokens) >= max(36, int(cond_len) * 8):
+        win = ras_history[-24:]
+        fb_rate = sum(1 for fb, _rm in win if fb) / 24.0
+        rm_mean = sum(rm for _fb, rm in win) / 24.0
+        if fb_rate >= 0.75 and rm_mean >= 0.58:
             return 'ras_collapse'
     cand = seg_tokens + [int(next_token)]
     n = len(cand)
@@ -111,7 +112,7 @@ def _dual_thinker_limits(max_len: int) -> dict:
     if max_len >= 2048:
         return {}
     if max_len >= 1024:
-        return dict(start_soft=384, start_hard=512, switch_soft=640, switch_hard=832, min_context=128)
+        return dict(start_soft=448, start_hard=576, switch_soft=704, switch_hard=832, min_context=128)
     s_soft = max(64, int(max_len * 0.375))
     s_hard = max(s_soft, int(max_len * 0.5))
     sw_soft = max(s_hard + 16, int(max_len * 0.625))
@@ -179,6 +180,7 @@ class _OVHostTalker:
         self._ov_talker = None
         self.decode_graph = None
         self._gpu_keeper = None
+        self._abort_evt = None
         self._SITalker = SITalker
 
     @property
@@ -232,6 +234,10 @@ class _OVHostTalker:
 
             with torch.inference_mode():
                 for _ in range(adaptive_cap + 1):
+                    if self._abort_evt is not None and self._abort_evt.is_set():
+                        state.last_stop_reason = 'fill'
+                        state.seg_lens.append(len(seg_tokens))
+                        return
                     if input_observer is not None:
                         input_observer(lm_input)
                     if state.graph is not None:
@@ -492,6 +498,9 @@ class MockStreamHandle:
             self._emit_chunk(rem)
         self.close()
 
+    def request_abort(self):
+        self._closed = True
+
     def close(self):
         self._closed = True
         self._buf = np.empty(0, dtype=np.float32)
@@ -583,6 +592,8 @@ class OVStreamHandle:
                  on_pcm: Optional[Callable[[np.ndarray], None]] = None,
                  on_metrics: Optional[Callable[[dict], None]] = None):
         import torch
+        from inference.infer_common import _pick, sample_delta
+        from inference.infer_streaming import repeat_constraint
         from inference.live_session import LiveSession
         from inference.realtime_protocol import WRITE_THRESHOLDS
         from inference.realtime_vad import ONSET_THRESHOLD, SilenceResetGate
@@ -596,6 +607,16 @@ class OVStreamHandle:
         self.on_pcm = on_pcm
         self.on_metrics = on_metrics
         self._closed = False
+        self._abort = threading.Event()
+        self._push_lock = threading.Lock()
+        self._speech_q: 'queue.Queue' = queue.Queue(maxsize=4)
+        self._speech_thread: Optional[threading.Thread] = None
+        self._speech_err: Optional[Exception] = None
+        self._text_history: List[int] = []
+        self._text_constrain = repeat_constraint(no_repeat_ngram_size=0, max_consecutive_repeats=3)
+        self._sample_delta = sample_delta
+        self._pick_fn = _pick
+        self._dual_thinker_active = False
         self._ka_bg = None
         self._ka_stats = None
         self._in_samples = 0
@@ -696,33 +717,50 @@ class OVStreamHandle:
                 ah = AsyncHiFT(dec.hift, emit=_async_emit, max_pending=4, on_done=_on_hift_done)
                 dec.hift = ah
                 self._async_hift = ah
+            orig_finish = dec.finish
+
+            def _wrapped_finish(emit):
+                self._drain_speech()
+                if not self._abort.is_set():
+                    return orig_finish(emit)
+
+            dec.finish = _wrapped_finish
             return dec
 
         wt = WRITE_THRESHOLDS.get(direction, None)
+        sess_kwargs = dict(
+            device='cpu',
+            speaker=engine._speaker,
+            prompter=engine._prompter,
+            chunk_ms=int(self.cfg['chunk_ms']),
+            max_text_tokens=96,
+            max_tail_steps=3,
+            write_threshold=wt,
+            acoustic_window_sec=10.0,
+            anchor_sec=0.0,
+            pin_talker_sos=True,
+            flush_write_tail=True,
+            dual=False,
+            on_text=_handle_text,
+            on_pcm=_handle_pcm,
+            on_trace=_handle_trace,
+            keep_source=False,
+            on_source=lambda _w: None,
+        )
         with engine._patch_scope():
-            self.session = LiveSession(
-                engine._model,
-                engine._tokenizer,
-                engine._stream_ids,
-                self.tgt_lang,
-                device='cpu',
-                speaker=engine._speaker,
-                prompter=engine._prompter,
-                chunk_ms=int(self.cfg['chunk_ms']),
-                max_tail_steps=3,
-                write_threshold=wt,
-                acoustic_window_sec=10.0,
-                anchor_sec=0.0,
-                pin_talker_sos=True,
-                flush_write_tail=True,
-                dual=False,
-                dual_thinker=False,
-                on_text=_handle_text,
-                on_pcm=_handle_pcm,
-                on_trace=_handle_trace,
-                keep_source=False,
-                on_source=lambda _w: None,
-            )
+            try:
+                self.session = LiveSession(
+                    engine._model, engine._tokenizer, engine._stream_ids, self.tgt_lang,
+                    dual_thinker=True, **sess_kwargs,
+                )
+                self._dual_thinker_active = True
+            except Exception as exc:                        # noqa: BLE001
+                self.engine._log(f'  [warn] DualThinker 启动失败，回退单 Thinker：{exc}')
+                self.session = LiveSession(
+                    engine._model, engine._tokenizer, engine._stream_ids, self.tgt_lang,
+                    dual_thinker=False, **sess_kwargs,
+                )
+                self._dual_thinker_active = False
             if self.gate is not None:
                 self.session._awaiting_speech = True
             orig_new_decoder = self.session._new_decoder
@@ -732,6 +770,9 @@ class OVStreamHandle:
 
             self.session._new_decoder = _wrapped_new_decoder
             _wrap_decoder(self.session.decoder)
+            self.session._write_step = self._pipelined_write_step
+        if engine._model is not None and getattr(engine._model, 'talker', None) is not None:
+            engine._model.talker._abort_evt = self._abort
         if engine._keepalive is not None:
             from runtime.gpu_keepalive import BackgroundGPUKeepAlive
             self._ka_bg = BackgroundGPUKeepAlive(engine._keepalive)
@@ -740,7 +781,154 @@ class OVStreamHandle:
                 if getattr(engine._model, 'talker', None) is not None:
                     engine._model.talker._gpu_keeper = self._ka_bg
             self._ka_bg.start()
+        self._speech_thread = threading.Thread(
+            target=self._speech_worker_loop, name='liv-speech-stage2', daemon=True,
+        )
+        self._speech_thread.start()
         torch.set_num_threads(int(self.cfg.get('torch_threads') or 2))
+
+    def _put_speech(self, item) -> bool:
+        while not self._abort.is_set():
+            try:
+                self._speech_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _pipelined_write_step(self, emit):
+        """Stage 1 WRITE: sample constrained translation delta & enqueue Talker+Flow to Stage 2."""
+        sess = self.session
+        max_tok = min(
+            int(sess.max_text_tokens),
+            max(0, int(sess.max_text_tokens) - (sess.tail_tokens if sess.src_done else 0)),
+        )
+        delta, out, term = self._sample_delta(
+            sess.embeds, sess._thinker_forward, sess._tok_emb, self._pick_fn,
+            sess.chunk_id, sess.eos_id, sess.wait_id,
+            ban_above=sess.ban_above, temperature=1.0, top_p=0.0,
+            max_tokens=max_tok,
+            history=self._text_history[-24:],
+            constrain=self._text_constrain,
+        )
+        sess.n_text += len(delta)
+        if delta:
+            self._text_history.extend(int(t) for t in delta)
+            if len(self._text_history) > 64:
+                del self._text_history[:-64]
+        if sess.src_done:
+            sess.tail_tokens += len(delta)
+        sess._observe_caches()
+        if not delta:
+            pos = sess.talker.graph.pos if sess.talker.graph is not None else 0
+            sess._trace(
+                'SPEECH', 'Talker', text='', codes=0, cond_len=0, initial_input_len=0,
+                first_q_len=None, forwards=0, single_q=0, q_total=0, mismatches=0,
+                before=pos, after=pos, held=min(pos, sess.talker.graph.max_len) if sess.talker.graph else 0,
+                capacity=sess.talker.graph.max_len if sess.talker.graph else 0,
+                stop_reason='no_text_delta', code_start=sess.total_codes, code_end=sess.total_codes,
+            )
+            return [], term
+        cond, piece = sess._translation_condition(delta, out)
+        ref_snap = sess.reference.for_write()
+        wid = int(sess.write_index)
+        src_sec = float(sess.reference.consumed / 16000.0)
+        src_done = bool(sess.src_done)
+        st_th = getattr(getattr(sess, 'run', None), 'static', None)
+        th_pos = int(st_th.pos) if st_th is not None else None
+        if not self._abort.is_set():
+            self._put_speech((
+                'synth', cond.detach().clone(), piece, ref_snap,
+                wid, src_sec, src_done, th_pos, emit,
+            ))
+        return ([piece] if piece else []), term
+
+    def _speech_worker_loop(self):
+        """Stage 2 worker: runs Talker+Flow on GPU.0 overlapping with next chunk's Encoder+Thinker."""
+        while True:
+            item = self._speech_q.get()
+            kind = item[0]
+            if kind == 'stop':
+                return
+            if kind == 'barrier':
+                item[1].set()
+                continue
+            if kind == 'synth':
+                if self._abort.is_set():
+                    continue
+                _k, cond, piece, ref_snap, wid, src_sec, src_done, th_pos, emit = item
+                t0 = time.perf_counter()
+                try:
+                    self._run_speech_synth(cond, piece, ref_snap, wid, src_sec, src_done, th_pos, emit)
+                except Exception as exc:                    # noqa: BLE001
+                    self._speech_err = exc
+                    if not self._abort.is_set():
+                        self.engine._log(f'  [error] 语音合成线程异常：{type(exc).__name__}: {exc}')
+                else:
+                    if not self._abort.is_set():
+                        self.metrics.write_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        self.metrics.avail_mem_mb = _sys_avail_mb()
+                        if self.on_metrics:
+                            self.on_metrics(self.metrics.to_dict())
+
+    def _run_speech_synth(self, cond, piece, ref_snap, wid, src_sec, src_done, th_pos, emit):
+        import torch
+
+        sess = self.session
+        if sess is None or self._abort.is_set():
+            return
+        with torch.inference_mode():
+            talker_start, _oldest, _prior_id, trace_start = sess._begin_talker_write(cond)
+            decoded_start = len(sess.talker.decoded)
+            tokens = sess.model.talker.stream_generate(
+                sess.talker, cond_chunk=cond, max_speech_tokens=sess.max_speech_tokens,
+                top_k=sess.talker_top_k, top_p=sess.talker_top_p,
+            )
+            sess.decoder.feed(tokens, ref_snap, emit)
+            graph = sess.talker.graph
+            codes = len(sess.talker.decoded) - decoded_start
+            sess.total_codes += codes
+            clen = int(cond.size(1))
+            guard_reason = getattr(sess.talker, 'guard_stop_reason', None)
+            entry = {
+                'write_id': wid,
+                'cond_len': clen,
+                'codes': codes,
+                'ratio': round(codes / max(1, clen), 2),
+                'stop_reason': sess.talker.last_stop_reason,
+                'guard_reason': guard_reason,
+                'src_done': src_done,
+                'talker_pos': int(graph.pos) if graph is not None else None,
+                'thinker_pos': th_pos,
+            }
+            self.write_log.append(entry)
+            if guard_reason:
+                self.guard_triggers += 1
+                self.engine._log(
+                    f'  [guard] WRITE #{wid} 触发 Talker 保护：{guard_reason} '
+                    f'(cond={clen}, codes={codes})'
+                )
+            if sess.flush_write_tail and sess.talker.last_stop_reason == 'fill' and not self._abort.is_set():
+                sess.decoder.flush_write(emit)
+            if sess.talker_history is not None and sess.talker_history.maxlen:
+                if sess.talker.last_stop_reason == 'fill':
+                    sess.talker_history.append((cond.detach().clone(), sess.talker.decoded[decoded_start:]))
+                else:
+                    sess.talker_history.clear()
+            del sess.talker.decoded[:-10]
+            if sess.dual and graph is not None:
+                graph.finish_write(sess.talker.last_stop_reason)
+
+    def _drain_speech(self, timeout: float = 60.0):
+        t = self._speech_thread
+        if t is None or not t.is_alive() or self._abort.is_set():
+            return
+        evt = threading.Event()
+        if not self._put_speech(('barrier', evt)):
+            return
+        t_end = time.perf_counter() + float(timeout)
+        while not evt.is_set() and not self._abort.is_set() and t.is_alive() and time.perf_counter() < t_end:
+            evt.wait(0.05)
 
     def _stats_snapshot(self):
         enc = self.engine._ov_encoder
@@ -757,66 +945,86 @@ class OVStreamHandle:
         return enc_s, th_s, hift_s
 
     def _reset_silence(self):
-        self.session.reset_after_silence()
+        self._drain_speech()
+        self._text_history.clear()
+        if not self._abort.is_set():
+            self.session.reset_after_silence()
         with self._pcm_lock:
             self._fade_pos = 0
 
+    def request_abort(self):
+        self._abort.set()
+
     def push_pcm(self, wav16: np.ndarray):
-        if self._closed:
+        if self._closed or self._abort.is_set():
             return
-        x = np.asarray(wav16, dtype=np.float32).reshape(-1)
-        if not x.size:
-            return
-        self._in_samples += int(x.size)
-        self.metrics.in_sec = round(self._in_samples / 16000.0, 2)
-        if self.gate is not None:
-            chunks = list(self.gate.push(x, final=False))
-        else:
-            chunks = [x]
-        for ch in chunks:
-            if ch is None:
-                self._reset_silence()
-                continue
-            enc0, th0, hf0 = self._stats_snapshot()
-            t0 = time.perf_counter()
-            self.session.push(ch)
-            dt = (time.perf_counter() - t0) * 1000.0
-            enc1, th1, hf1 = self._stats_snapshot()
-            d_enc = (enc1 - enc0) * 1000.0
-            d_th = (th1 - th0) * 1000.0
-            d_hf = (hf1 - hf0) * 1000.0
-            if dt > 150.0 or d_enc > 1.0 or d_th > 1.0:
-                self.metrics.chunks += 1
-                self.metrics.write_ms = round(dt, 1)
-                if d_enc > 0.0:
-                    self.metrics.encoder_ms = round(d_enc, 1)
-                if d_th > 0.0:
-                    self.metrics.thinker_ms = round(d_th, 1)
-                if self._async_hift is None and d_hf > 0.0:
-                    self.metrics.hift_ms = round(d_hf, 1)
-                self.metrics.avail_mem_mb = _sys_avail_mb()
-                if self.on_metrics:
-                    self.on_metrics(self.metrics.to_dict())
+        with self._push_lock:
+            if self._closed or self._abort.is_set():
+                return
+            x = np.asarray(wav16, dtype=np.float32).reshape(-1)
+            if not x.size:
+                return
+            self._in_samples += int(x.size)
+            self.metrics.in_sec = round(self._in_samples / 16000.0, 2)
+            if self.gate is not None:
+                chunks = list(self.gate.push(x, final=False))
+            else:
+                chunks = [x]
+            for ch in chunks:
+                if self._abort.is_set():
+                    break
+                if ch is None:
+                    self._reset_silence()
+                    continue
+                enc0, th0, hf0 = self._stats_snapshot()
+                t0 = time.perf_counter()
+                self.session.push(ch)
+                dt = (time.perf_counter() - t0) * 1000.0
+                enc1, th1, hf1 = self._stats_snapshot()
+                d_enc = (enc1 - enc0) * 1000.0
+                d_th = (th1 - th0) * 1000.0
+                d_hf = (hf1 - hf0) * 1000.0
+                if dt > 150.0 or d_enc > 1.0 or d_th > 1.0:
+                    self.metrics.chunks += 1
+                    if self._speech_thread is None:
+                        self.metrics.write_ms = round(dt, 1)
+                    if d_enc > 0.0:
+                        self.metrics.encoder_ms = round(d_enc, 1)
+                    if d_th > 0.0:
+                        self.metrics.thinker_ms = round(d_th, 1)
+                    if self._async_hift is None and d_hf > 0.0:
+                        self.metrics.hift_ms = round(d_hf, 1)
+                    self.metrics.avail_mem_mb = _sys_avail_mb()
+                    if self.on_metrics and not self._abort.is_set():
+                        self.on_metrics(self.metrics.to_dict())
 
     def finish(self):
         if self._closed:
             return
         try:
-            if self.gate is not None:
-                for ch in self.gate.push(np.empty(0, dtype=np.float32), final=True):
-                    if ch is None:
-                        self._reset_silence()
-                    else:
-                        self.session.push(ch)
-            self.session.finish()
-            if self._async_hift is not None:
-                self._async_hift.drain()
+            with self._push_lock:
+                if self._closed or self._abort.is_set():
+                    return
+                if self.gate is not None:
+                    for ch in self.gate.push(np.empty(0, dtype=np.float32), final=True):
+                        if self._abort.is_set():
+                            break
+                        if ch is None:
+                            self._reset_silence()
+                        else:
+                            self.session.push(ch)
+                if not self._abort.is_set():
+                    self.session.finish()
+                self._drain_speech()
+                if self._async_hift is not None:
+                    self._async_hift.drain()
         finally:
             self.close()
 
     def session_summary(self) -> dict:
         return {
             'direction': self.direction,
+            'dual_thinker': self._dual_thinker_active,
             'chunks': self.metrics.chunks,
             'writes': self.metrics.writes,
             'waits': self.metrics.waits,
@@ -829,7 +1037,23 @@ class OVStreamHandle:
         }
 
     def close(self):
-        if not self._closed:
+        self._abort.set()
+        if self._speech_thread is not None:
+            while True:
+                try:
+                    self._speech_q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self._speech_q.put_nowait(('stop',))
+            except queue.Full:
+                pass
+            if self._speech_thread is not threading.current_thread():
+                self._speech_thread.join(timeout=5.0)
+            self._speech_thread = None
+        with self._push_lock:
+            if self._closed:
+                return
             self._closed = True
             model = getattr(self.engine, '_model', None)
             if model is not None:
@@ -837,6 +1061,8 @@ class OVStreamHandle:
                 talker = getattr(model, 'talker', None)
                 if talker is not None:
                     talker._gpu_keeper = None
+                    if getattr(talker, '_abort_evt', None) is self._abort:
+                        talker._abort_evt = None
             if self._ka_bg is not None:
                 try:
                     self._ka_bg.stop()
@@ -1190,8 +1416,9 @@ class OVLiveEngine:
             return self.status_dict()
 
     def _patch_scope(self):
-        """Temporarily route upstream LiveSession's thinker_static_runner / TalkerStreamState to OV."""
+        """Temporarily route upstream LiveSession's thinker_static_runner / DualThinkerRunner / TalkerStreamState to OV."""
         import contextlib
+        import inference.dual_thinker as dual_th
         import inference.infer_streaming as inf_s
         import inference.live_session as live_s
         from runtime.ov_thinker import make_thinker
@@ -1201,10 +1428,18 @@ class OVLiveEngine:
         @contextlib.contextmanager
         def _ctx():
             orig_tsr = inf_s.thinker_static_runner
+            orig_dual_tsr = dual_th.thinker_static_runner
+            orig_dual_cls = dual_th.DualThinkerRunner
             orig_tss = live_s.TalkerStreamState
 
             def _ov_tsr(model, max_len=2048, graph_lens=(1, 9, 10), *, ring=False, slot=0):
                 return make_thinker(engine._ov_thinker_comp)
+
+            class _OVDualThinkerRunner(orig_dual_cls):
+                def __init__(self, model, embeds, *, graph_lens=None, **limits):
+                    if not limits:
+                        limits = _dual_thinker_limits(int(engine._ov_thinker_comp['meta']['max_len']))
+                    super().__init__(model, embeds, graph_lens=graph_lens, **limits)
 
             class _OVTalkerStreamState(orig_tss):
                 def __init__(self, talker, prompt_tokens=None, dtype=None, device=None, cuda_graph=False,
@@ -1216,11 +1451,15 @@ class OVLiveEngine:
                                                          ring=True, pin_sos=pin_sos)
 
             inf_s.thinker_static_runner = _ov_tsr
+            dual_th.thinker_static_runner = _ov_tsr
+            dual_th.DualThinkerRunner = _OVDualThinkerRunner
             live_s.TalkerStreamState = _OVTalkerStreamState
             try:
                 yield
             finally:
                 inf_s.thinker_static_runner = orig_tsr
+                dual_th.thinker_static_runner = orig_dual_tsr
+                dual_th.DualThinkerRunner = orig_dual_cls
                 live_s.TalkerStreamState = orig_tss
 
         return _ctx()

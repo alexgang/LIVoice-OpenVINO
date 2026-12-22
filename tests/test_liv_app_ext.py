@@ -399,11 +399,14 @@ def test_talker_collapse_guard_and_stream_generate():
 
     # Normal diverse sequence passes
     assert _detect_talker_collapse(list(range(40)), 40, 5, 104) is None
-    # RAS-masked droning collapse: distinct post-RAS tokens, high fallback & repeat mass
-    normal_ras = [(False, 0.08)] * 14 + [(True, 0.20)] * 4
-    assert _detect_talker_collapse(list(range(17)), 17, 10, 160, ras_history=normal_ras) is None
-    collapse_ras = [(True, 0.65)] * 10 + [(False, 0.50)] * 8
-    assert _detect_talker_collapse(list(range(17)), 17, 10, 160, ras_history=collapse_ras) == 'ras_collapse'
+    # Normal short speech with repeated words (e.g. WRITE #1/#3) must NOT false-trigger ras_collapse
+    short_ras = [(True, 0.55)] * 10 + [(False, 0.45)] * 8
+    assert _detect_talker_collapse(list(range(28)), 28, 11, 174, ras_history=short_ras) is None
+    moderate_ras = [(True, 0.55)] * 14 + [(False, 0.45)] * 10
+    assert _detect_talker_collapse(list(range(40)), 40, 5, 90, ras_history=moderate_ras) is None
+    # Sustained runaway RAS-masked droning collapse triggers ras_collapse
+    collapse_ras = [(True, 0.65)] * 19 + [(False, 0.50)] * 5
+    assert _detect_talker_collapse(list(range(40)), 40, 3, 62, ras_history=collapse_ras) == 'ras_collapse'
     # Single-token stall: 12 identical tokens at n >= 15
     assert _detect_talker_collapse([1, 2, 3] + [7] * 11, 7, 5, 104) == 'repeat_stall'
     # Periodic stutter loop (period 2 & period 4 repeated 4x)
@@ -493,6 +496,31 @@ def test_talker_collapse_guard_and_stream_generate():
     assert state2.last_stop_reason == 'fill'
     assert state2.guard_stop_reason is None
     assert state2.n_fill == 1
+
+    # Immediate abort event stops stream_generate before running any step
+    import threading
+    abort_evt = threading.Event()
+    abort_evt.set()
+    talker._abort_evt = abort_evt
+    state3 = types.SimpleNamespace(
+        dtype=torch.float32,
+        device=torch.device('cpu'),
+        pending=talker.sos_embed(),
+        graph=_FakeGraph(),
+        past_key_values=None,
+        decoded=[],
+        cond_consumed=0,
+        n_seg=0,
+        n_fill=0,
+        n_segcap=0,
+        seg_lens=[],
+        finished=False,
+        last_stop_reason=None,
+        guard_stop_reason=None,
+    )
+    toks3 = list(talker.stream_generate(state3, cond_chunk=cond, max_speech_tokens=200, top_k=1, tau_r=1.0))
+    assert toks3 == []
+    assert state3.last_stop_reason == 'fill'
 
 
 def test_winmm_player_wavehdr_and_drain_stop(tmp_path):
@@ -632,3 +660,63 @@ def test_wasapi_decode_and_loopback_probe():
         assert len(chunks) >= 1
         assert chunks[0].dtype == np.float32
         assert chunks[0].size > 0
+
+
+def test_dual_thinker_repeat_guard_and_stage2_pipeline():
+    import queue
+    import threading
+    import torch
+    from inference.infer_streaming import repeat_constraint
+    from runtime.patch import LiveMetrics, OVStreamHandle, _dual_thinker_limits
+
+    lim = _dual_thinker_limits(1024)
+    assert 0 < lim['start_soft'] <= lim['start_hard'] < lim['switch_hard'] <= 1024
+    assert 1024 - lim['switch_hard'] >= 192
+    assert lim['start_soft'] < lim['switch_soft'] <= lim['switch_hard']
+
+    constrain = repeat_constraint(no_repeat_ngram_size=0, max_consecutive_repeats=3)
+    assert constrain is not None
+    # Ban 4th consecutive identical token ('8' runaway)
+    logits = torch.zeros(32, dtype=torch.float32)
+    logits[8] = 10.0
+    out_ban = constrain(logits, [1, 8, 8, 8])
+    assert torch.isneginf(out_ban[8])
+    # Allow 3rd consecutive and non-consecutive repeat
+    out_ok3 = constrain(logits, [1, 8, 8])
+    assert not torch.isneginf(out_ok3[8])
+    out_ok_nonadj = constrain(logits, [8, 1, 8, 2, 8])
+    assert not torch.isneginf(out_ok_nonadj[8])
+
+    # Exercise Stage 2 worker loop + barrier drain + abort/close cleanly
+    order = []
+    h = object.__new__(OVStreamHandle)
+    h._abort = threading.Event()
+    h._push_lock = threading.Lock()
+    h._closed = False
+    h._speech_q = queue.Queue(maxsize=4)
+    h._speech_err = None
+    h._ka_bg = None
+    h._async_hift = None
+    h.session = None
+    h.on_metrics = None
+    h.metrics = LiveMetrics()
+    h.engine = type('_E', (), {'_model': None, '_log': lambda *a: None})()
+
+    def _fake_synth(cond, piece, ref_snap, wid, src_sec, src_done, th_pos, emit):
+        order.append(wid)
+        emit(wid)
+
+    h._run_speech_synth = _fake_synth
+    h._speech_thread = threading.Thread(target=h._speech_worker_loop, daemon=True)
+    h._speech_thread.start()
+    emitted = []
+    for wid in (1, 2, 3):
+        assert h._put_speech(('synth', None, f'p{wid}', None, wid, float(wid), False, 100, emitted.append))
+    h._drain_speech(timeout=5.0)
+    assert order == [1, 2, 3]
+    assert emitted == [1, 2, 3]
+    h.request_abort()
+    assert not h._put_speech(('synth', None, 'drop', None, 4, 4.0, False, 100, emitted.append))
+    h.close()
+    assert h._closed is True
+    assert order == [1, 2, 3]
