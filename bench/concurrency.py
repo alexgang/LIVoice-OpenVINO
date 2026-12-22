@@ -684,8 +684,10 @@ def main():
                     help='LIV-017: idle-only GPU keepalive ping interval ms during pacing waits; 0 = off')
     ap.add_argument('--gpu_keepalive_dim', type=int, default=512,
                     help='LIV-017: square matmul dim for GPU keepalive op')
-    ap.add_argument('--gpu_keepalive_guard_ms', type=float, default=120.0,
-                    help='LIV-018: stop firing keepalive pings within this many ms of deadline to prevent overshoot')
+    ap.add_argument('--gpu_keepalive_guard_ms', type=float, default=25.0,
+                    help='LIV-019: stop firing keepalive pings within this many ms of deadline (default 25 ms)')
+    ap.add_argument('--gpu_keepalive_sync', action='store_true',
+                    help='LIV-019: force synchronous keepalive pings (default: async wait_for, zero overshoot)')
     ap.add_argument('--trace', action='store_true',
                     help='LIV-017: record per-WRITE trace (gap_ms, prefill_ms, step_p50/max, flow_ms, write_ms)')
     a = ap.parse_args()
@@ -801,6 +803,7 @@ def main():
                 w.offset = a.chunk_ms / 1000 * chunk_rate.index(w) / len(chunk_rate)
         if a.gpu_yield_ms and w.device.startswith('GPU'):
             w.yield_s = a.gpu_yield_ms / 1000
+    ka = None
     if a.gpu_keepalive_ms and a.gpu_keepalive_ms > 0:
         ka_target = (next((w for w in workers if w.name == 'speech'), None) if a.chain
                      else next((w for w in workers if w.name == 'talker' and w.device.startswith('GPU')), None))
@@ -809,11 +812,13 @@ def main():
         if ka_target is not None:
             from runtime.gpu_keepalive import GPUKeepAlive
             ka = GPUKeepAlive(device=ka_target.device, core=core, interval_ms=a.gpu_keepalive_ms,
-                              dim=a.gpu_keepalive_dim, guard_ms=a.gpu_keepalive_guard_ms)
+                              dim=a.gpu_keepalive_dim, guard_ms=a.gpu_keepalive_guard_ms,
+                              async_ping=not a.gpu_keepalive_sync)
             ka_target.keepalive = ka
             res['gpu_keepalive'] = dict(worker=ka_target.name, device=ka_target.device,
                                         interval_ms=a.gpu_keepalive_ms, dim=a.gpu_keepalive_dim,
                                         guard_ms=a.gpu_keepalive_guard_ms,
+                                        async_ping=ka.async_ping,
                                         compile_config=ka.compile_config,
                                         compile_sec=ka.compile_sec)
     if a.trace:
@@ -876,11 +881,15 @@ def main():
                 pass
         res['encoder_compiled_properties'] = eprops
     watch.begin('timed')
-    solo = {}
-    for w in workers:
-        solo.update(run_phase([w], a.seconds))
-    conc = run_phase(workers, a.seconds)
-    watch.end('timed')
+    try:
+        solo = {}
+        for w in workers:
+            solo.update(run_phase([w], a.seconds))
+        conc = run_phase(workers, a.seconds)
+    finally:
+        watch.end('timed')
+        if ka is not None:
+            ka.close()
     after = snap()
     res['buckets'] = {k: d.bucket_report() for k, d in decoders.items()}
     res['buckets_compiled_in_timed'] = {k: sorted(set(after[k]) - set(before[k])) for k in after

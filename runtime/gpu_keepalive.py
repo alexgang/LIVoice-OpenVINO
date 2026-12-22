@@ -20,7 +20,8 @@ import time
 
 
 class GPUKeepAlive:
-    def __init__(self, device='GPU.0', core=None, interval_ms=50.0, config=None, rows=16, dim=512, guard_ms=0.0):
+    def __init__(self, device='GPU.0', core=None, interval_ms=50.0, config=None, rows=16, dim=512,
+                 guard_ms=0.0, async_ping=True):
         import numpy as np
         import openvino as ov
         from openvino import opset13 as ops
@@ -31,6 +32,10 @@ class GPUKeepAlive:
         self.guard_ms = max(0.0, float(guard_ms))
         self.guard_s = self.guard_ms / 1000.0
         self._eff_guard_s = max(0.002, self.guard_s)
+        self.async_ping = bool(async_ping)
+        self._inflight = False
+        self._inflight_t0 = 0.0
+        self.deferred = 0
         self.rows = int(rows)
         self.dim = int(dim)
         self.pings = 0
@@ -70,23 +75,64 @@ class GPUKeepAlive:
         self._tensor = ov.Tensor(np.ones((self.rows, self.dim), dtype=np.float32) * 0.01)
         self.req.set_input_tensor(self._tensor)
 
-    def ping(self):
-        t0 = time.perf_counter()
-        self.req.infer()
-        dt = time.perf_counter() - t0
+    def _record_ping_dt(self, dt):
         self.pings += 1
         self.ping_sec += dt
         self._ping_dts.append(dt)
+
+    def _poll_inflight(self, timeout_s, stop=None):
+        """Poll an in-flight async ping up to timeout_s. Returns True if completed."""
+        if not self._inflight:
+            return True
+        t_end = time.perf_counter() + max(0.0, float(timeout_s))
+        while self._inflight:
+            if stop is not None and stop.is_set():
+                return False
+            rem_s = t_end - time.perf_counter()
+            if rem_s <= 0:
+                if self.req.wait_for(0):
+                    dt = time.perf_counter() - self._inflight_t0
+                    self._inflight = False
+                    self._record_ping_dt(dt)
+                    return True
+                return False
+            step_ms = max(1, min(20, int(rem_s * 1000.0) or 1))
+            if self.req.wait_for(step_ms):
+                dt = time.perf_counter() - self._inflight_t0
+                self._inflight = False
+                self._record_ping_dt(dt)
+                return True
+        return True
+
+    def ping(self):
+        if self._inflight:
+            try:
+                self.req.wait()
+                self._record_ping_dt(time.perf_counter() - self._inflight_t0)
+            finally:
+                self._inflight = False
+        t0 = time.perf_counter()
+        self.req.infer()
+        dt = time.perf_counter() - t0
+        self._record_ping_dt(dt)
         return dt
 
     def sleep_until(self, deadline, stop=None):
         """Sleep until perf_counter() reaches deadline, pinging during idle intervals.
 
-        Never starts a synchronous ping within `_eff_guard_s` of deadline so a
-        driver wakeup stall does not overshoot the next slot. Returns True if
-        stop event was set before deadline, else False.
+        In async mode (`async_ping=True`, default), pings use `start_async()` +
+        bounded `wait_for()` so a stalled driver wakeup can never overshoot the
+        deadline — unfinished pings are deferred to the next idle gap.
+        Returns True if stop event was set before deadline, else False.
         """
         g = self._eff_guard_s
+        if self._inflight:
+            rem0 = deadline - time.perf_counter()
+            if rem0 <= 0 or not self._poll_inflight(max(0.0, rem0), stop=stop):
+                if stop is not None and stop.is_set():
+                    return True
+                self.deferred += 1
+                return False
         while True:
             if stop is not None and stop.is_set():
                 return True
@@ -106,15 +152,38 @@ class GPUKeepAlive:
                 else:
                     time.sleep(wait_s)
             if time.perf_counter() < deadline - g:
-                self.ping()
-                ov = time.perf_counter() - deadline
-                if ov > 0:
-                    self.overshoots += 1
-                    if ov > self.overshoot_max_s:
-                        self.overshoot_max_s = ov
+                if self.async_ping:
+                    self._inflight_t0 = time.perf_counter()
+                    self.req.start_async()
+                    self._inflight = True
+                    rem_after = max(0.0, deadline - time.perf_counter())
+                    if not self._poll_inflight(rem_after, stop=stop):
+                        if stop is not None and stop.is_set():
+                            return True
+                        self.deferred += 1
+                        return False
+                else:
+                    self.ping()
+                    ov = time.perf_counter() - deadline
+                    if ov > 0:
+                        self.overshoots += 1
+                        if ov > self.overshoot_max_s:
+                            self.overshoot_max_s = ov
 
     def sleep(self, seconds, stop=None):
         return self.sleep_until(time.perf_counter() + float(seconds), stop=stop)
+
+    def close(self):
+        if self._inflight:
+            try:
+                self.req.wait()
+                self._record_ping_dt(time.perf_counter() - self._inflight_t0)
+            except Exception:                               # noqa: BLE001
+                pass
+            finally:
+                self._inflight = False
+
+    stop = close
 
     def take_stats(self):
         import numpy as np
@@ -122,16 +191,20 @@ class GPUKeepAlive:
         n, sec = self.pings, self.ping_sec
         dts = self._ping_dts
         ovs, ov_max = self.overshoots, self.overshoot_max_s
+        deferred = self.deferred
         self.pings = 0
         self.ping_sec = 0.0
         self._ping_dts = []
         self.overshoots = 0
         self.overshoot_max_s = 0.0
+        self.deferred = 0
         arr = np.asarray(dts, dtype=np.float64) * 1000.0 if dts else None
         return dict(
             device=self.device,
             interval_ms=round(self.interval_ms, 2),
             guard_ms=round(self.guard_ms, 2),
+            async_ping=self.async_ping,
+            deferred=int(deferred),
             rows=self.rows,
             dim=self.dim,
             compile_config=self.compile_config,
