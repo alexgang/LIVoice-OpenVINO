@@ -15,6 +15,12 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def _isolate_localappdata(monkeypatch, tmp_path):
+    """Ensure tests never overwrite the user's real %LOCALAPPDATA%\\LIVoiceOV\\config.json."""
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'localappdata'))
+
+
 def test_device_config_presets_validate_and_persist(tmp_path):
     from runtime import device_config as dc
 
@@ -267,3 +273,111 @@ def test_extension_manifest_files_and_device_controls():
         assert f'id="dev_{stage}"' in popup_html
     assert '/api/devices' in popup_js
     assert '/api/config' in popup_js
+
+
+def test_ov_host_si_and_talker_contract():
+    import types
+    import torch
+    from runtime.patch import _OVHostSI, _OVHostTalker
+
+    cfg = types.SimpleNamespace(
+        audio_ids=[248076],
+        talker_bridge_layer=-1,
+        talker_sos_token=6561,
+        talker_eos_token=6562,
+        talker_task_token=6563,
+        talker_fill_token=6564,
+        speech_token_size=6561,
+        talker_vocab_size=6565,
+    )
+    tk_emb = torch.randn(6565, 16, dtype=torch.bfloat16)
+    tk_head = torch.randn(6565, 16, dtype=torch.bfloat16)
+    talker = _OVHostTalker(cfg, tk_emb, tk_head)
+    assert talker.speech_embedding.weight.dtype == torch.float32
+    assert talker.llm_decoder.weight.dtype == torch.float32
+    assert talker.speech_head is talker.llm_decoder
+    sos = talker.sos_embed()
+    assert sos.shape == (1, 1, 16) and sos.dtype == torch.float32
+    logits = talker.llm_decoder(sos)
+    assert logits.shape == (1, 1, 6565) and logits.dtype == torch.float32
+
+    th_emb = torch.randn(100, 32, dtype=torch.bfloat16)
+    tk_txt = torch.randn(100, 32, dtype=torch.bfloat16)
+    enc_cfg = types.SimpleNamespace(sliding_window=750)
+    host = _OVHostSI(cfg, th_emb, tk_txt, talker, enc_cfg, audio_processor=object())
+    assert host.audio_encoder.encoder.config.sliding_window == 750
+    assert host.STREAM_TOKEN_HOP_LEN == 25
+    assert host.STREAM_SAMPLES_PER_MEL == 480
+
+    # inject_audio_features works without nn.Module errors
+    pad_ids = torch.tensor([[248076, 248076]], dtype=torch.long)
+    h = torch.zeros(1, 2, 32, dtype=torch.bfloat16)
+    af = torch.ones(2, 32, dtype=torch.float32)
+    injected = host.inject_audio_features(pad_ids, h, [af])
+    assert torch.allclose(injected, torch.ones_like(h))
+
+    # pick_bridge_hidden + gather_answer_hidden + build_stream_talker_condition
+    out_stub = types.SimpleNamespace(last_hidden_state=torch.randn(1, 4, 32, dtype=torch.float32))
+    picked = host.pick_bridge_hidden(out_stub)
+    am = torch.tensor([[0, 0, 1, 1]], dtype=torch.long)
+    gathered, lens = host.gather_answer_hidden(picked, am)
+    assert gathered.shape == (1, 2, 32) and int(lens[0]) == 2
+    seen = {}
+
+    def _fake_fuse(bh, th):
+        seen['bh'] = bh.shape
+        seen['th'] = th.shape
+        return torch.zeros(bh.size(0), bh.size(1), 16, dtype=torch.float32)
+
+    host._fuse_talker_condition = _fake_fuse
+    cond = host.build_stream_talker_condition(gathered, torch.tensor([[1, 2]], dtype=torch.long))
+    assert cond.shape == (1, 2, 16)
+    assert seen == {'bh': (1, 2, 32), 'th': (1, 2, 32)}
+
+
+def test_async_hift_emits_pcm():
+    import torch
+    from runtime.async_hift import AsyncHiFT
+
+    class _FakeInnerHiFT:
+        scale = 480
+
+        def __init__(self):
+            self.total_frames = 0
+            self.total_samples = 0
+
+        def feed(self, new_mel, finalize=False, *, flush_tail=False):
+            n = int(new_mel.size(-1))
+            self.total_frames += n
+            out = torch.full((1, n * self.scale), 0.25, dtype=torch.float32)
+            self.total_samples += int(out.size(-1))
+            return out
+
+    got = []
+    done_events = []
+    ah = AsyncHiFT(
+        _FakeInnerHiFT(),
+        emit=lambda chunk: got.append(chunk.detach().float().cpu().numpy().reshape(-1)),
+        max_pending=4,
+        on_done=lambda *a: done_events.append(a),
+    )
+    try:
+        ret = ah.feed(torch.zeros(1, 80, 4), finalize=False, flush_tail=True)
+        assert ret.numel() == 0
+        ah.drain()
+    finally:
+        ah.close()
+    assert len(got) == 1
+    assert got[0].size == 4 * 480
+    assert np.allclose(got[0], 0.25)
+    assert len(done_events) == 1
+
+
+def test_talker_npu_uses_static_lens():
+    from runtime.patch import _talker_lens_for_device
+
+    assert _talker_lens_for_device({'dyn_len': 16}, 'NPU') is None
+    assert _talker_lens_for_device({'dyn_len': 16}, 'npu.0') is None
+    assert _talker_lens_for_device({'dyn_len': 16}, 'GPU.0') == ('dyn',)
+    assert _talker_lens_for_device({'dyn_len': 16}, 'CPU') == ('dyn',)
+    assert _talker_lens_for_device({'dyn_len': 0}, 'GPU.0') is None

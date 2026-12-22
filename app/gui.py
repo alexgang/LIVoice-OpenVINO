@@ -20,6 +20,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Optional
@@ -50,6 +51,24 @@ from runtime.device_config import (  # noqa: E402
     save_config,
     validate_config,
 )
+
+
+def _gui_log_path() -> str:
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    if base:
+        return os.path.join(base, 'LIVoiceOV', 'gui.log')
+    return os.path.join(ROOT, 'gui.log')
+
+
+def _write_gui_log(text: str) -> str:
+    path = _gui_log_path()
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] {text.rstrip()}\n\n')
+    except Exception:                                       # noqa: BLE001
+        pass
+    return path
 
 
 def _format_dev_label(dev: dict) -> str:
@@ -448,7 +467,9 @@ class LIVoiceDesktopApp:
                 save_config(eng.status_dict()['config'])
                 self._ui_q.put(('engine_ready', eng, auto_start_bridge))
             except Exception as exc:                        # noqa: BLE001
-                self._ui_q.put(('engine_error', repr(exc)))
+                tb = traceback.format_exc()
+                log_path = _write_gui_log(f'引擎加载失败:\n{tb}')
+                self._ui_q.put(('engine_error', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}'))
 
         threading.Thread(target=worker, name='liv-engine-load', daemon=True).start()
 
@@ -483,12 +504,19 @@ class LIVoiceDesktopApp:
             wav_path=out_wav,
         )
         self.player.start()
-        self.session = self.engine.create_session(
-            direction=self.dir_var.get(),
-            on_text=lambda d: self._ui_q.put(('text', d)),
-            on_pcm=lambda pcm: self._on_session_pcm(pcm),
-            on_metrics=lambda m: self._ui_q.put(('metrics', m)),
-        )
+        try:
+            self.session = self.engine.create_session(
+                direction=self.dir_var.get(),
+                on_text=lambda d: self._ui_q.put(('text', d)),
+                on_pcm=lambda pcm: self._on_session_pcm(pcm),
+                on_metrics=lambda m: self._ui_q.put(('metrics', m)),
+            )
+        except Exception as exc:                            # noqa: BLE001
+            log_path = _write_gui_log(f'创建会话失败:\n{traceback.format_exc()}')
+            self.player.stop()
+            self.player = None
+            messagebox.showerror('启动失败', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}')
+            return
         if mode == 'mic':
             sel = self.mic_var.get()
             dev_id = next((d['id'] for d in self.input_devs if d['name'] == sel), -1)
@@ -508,7 +536,11 @@ class LIVoiceDesktopApp:
 
     def _push_audio(self, wav16):
         if self.session is not None and self._running:
-            self.session.push_pcm(wav16)
+            try:
+                self.session.push_pcm(wav16)
+            except Exception as exc:                        # noqa: BLE001
+                log_path = _write_gui_log(f'推理异常:\n{traceback.format_exc()}')
+                self._ui_q.put(('session_error', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}'))
 
     def _on_session_pcm(self, pcm):
         if self.player is not None:
@@ -646,7 +678,13 @@ class LIVoiceDesktopApp:
                     self._busy_loading = False
                     self.load_btn.configure(state='normal')
                     self.status_var.set('加载失败')
+                    self._log_caption(f'\n[引擎加载失败] {payload[0]}\n')
                     messagebox.showerror('引擎加载失败', payload[0])
+                elif kind == 'session_error':
+                    self._stop_session()
+                    self.status_var.set('推理异常')
+                    self._log_caption(f'\n[推理异常] {payload[0]}\n')
+                    messagebox.showerror('同传推理异常', payload[0])
         except queue.Empty:
             pass
         self.root.after(80, self._poll_ui_queue)

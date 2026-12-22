@@ -11,12 +11,14 @@ Provides:
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
 import sys
 import threading
 import time
 from dataclasses import asdict, dataclass
+from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
@@ -63,6 +65,188 @@ def _sys_avail_mb() -> Optional[float]:
         return round(psutil.virtual_memory().available / (1024 * 1024), 1)
     except Exception:                                       # noqa: BLE001
         return None
+
+
+def _talker_lens_for_device(tm: dict, device: str):
+    """NPU rejects talker_dyn.xml dynamic shapes; use static IRs on NPU."""
+    if tm.get('dyn_len') and not str(device).upper().startswith('NPU'):
+        return ('dyn',)
+    return None
+
+
+def _load_safetensor(model_dir: str, key: str, *, required: bool = True):
+    """Load a single tensor from a sharded or single safetensors checkpoint."""
+    from safetensors import safe_open
+
+    index_path = os.path.join(model_dir, 'model.safetensors.index.json')
+    if os.path.isfile(index_path):
+        with open(index_path, encoding='utf-8') as f:
+            weight_map = json.load(f)['weight_map']
+        shard = weight_map.get(key)
+        if not shard:
+            if required:
+                raise KeyError(f'Checkpoint index missing key: {key}')
+            return None
+        shard_path = os.path.join(model_dir, shard)
+    else:
+        shard_path = os.path.join(model_dir, 'model.safetensors')
+        if not os.path.isfile(shard_path):
+            raise FileNotFoundError(f'未找到 safetensors 权重文件：{model_dir}')
+    with safe_open(shard_path, framework='pt', device='cpu') as f:
+        if key not in f.keys():
+            if required:
+                raise KeyError(f'Tensor {key} not found in {shard_path}')
+            return None
+        return f.get_tensor(key)
+
+
+class _OVHostTalker:
+    """Lightweight host shell for SITalker (embeddings + head + sampling only).
+
+    Avoids instantiating 28 PyTorch transformer layers when Talker runs on OV IR.
+    """
+
+    def __init__(self, config, speech_embed_w, llm_decoder_w):
+        import torch
+        from torch import nn
+        from model.model_si import SITalker
+
+        self.config = config
+        self.speech_embedding = nn.Embedding.from_pretrained(
+            speech_embed_w.to(torch.float32).contiguous(), freeze=True
+        )
+        head_w = llm_decoder_w.to(torch.float32).contiguous()
+        self.llm_decoder = nn.Linear(head_w.shape[1], head_w.shape[0], bias=False)
+        self.llm_decoder.weight = nn.Parameter(head_w, requires_grad=False)
+        self.sos_token = int(config.talker_sos_token)
+        self.eos_token = int(config.talker_eos_token)
+        self.task_token = int(config.talker_task_token)
+        self.fill_token = int(config.talker_fill_token)
+        self.stop_token_ids = list(range(int(config.speech_token_size), int(config.talker_vocab_size)))
+        self._ov_talker = None
+        self.decode_graph = None
+        self._SITalker = SITalker
+
+    @property
+    def speech_head(self):
+        return self.llm_decoder
+
+    def special_embed(self, token_id, dtype=None, device=None):
+        return self._SITalker.special_embed(self, token_id, dtype=dtype, device=device)
+
+    def sos_embed(self, dtype=None, device=None):
+        return self._SITalker.sos_embed(self, dtype=dtype, device=device)
+
+    def task_embed(self, dtype=None, device=None):
+        return self._SITalker.task_embed(self, dtype=dtype, device=device)
+
+    def stream_generate(self, state, cond_chunk=None, finalize=False,
+                        max_speech_tokens=750, top_k=25, top_p=0.8,
+                        win_size=10, tau_r=0.1, input_observer=None):
+        return self._SITalker.stream_generate(
+            self, state, cond_chunk=cond_chunk, finalize=finalize,
+            max_speech_tokens=max_speech_tokens, top_k=top_k, top_p=top_p,
+            win_size=win_size, tau_r=tau_r, input_observer=input_observer,
+        )
+
+    def _ras_sampling(self, *args, **kwargs):
+        return self._SITalker._ras_sampling(self, *args, **kwargs)
+
+    @staticmethod
+    def _nucleus_sampling(scores, top_k, top_p, dist=None):
+        from model.model_si import SITalker
+        return SITalker._nucleus_sampling(scores, top_k, top_p, dist=dist)
+
+
+class _OVHostSI:
+    """Plain Python host shell matching the exact contract LiveSession uses on SI.
+
+    Not a torch.nn.Module so OpenVINO stubs/adapters can be attached freely
+    without nn.Module.__setattr__ TypeErrors.
+    """
+
+    def __init__(self, config, thinker_embed_w, talker_text_embed_w, talker: _OVHostTalker,
+                 audio_encoder_cfg, audio_processor):
+        from torch import nn
+        from model.base_model import AudioEncoderMixin
+        from model.model_si import SI
+
+        self._AudioEncoderMixin = AudioEncoderMixin
+        self._SI = SI
+
+        self.STREAM_TOKEN_HOP_LEN = SI.STREAM_TOKEN_HOP_LEN
+        self.STREAM_TOKEN_MAX_HOP_LEN = SI.STREAM_TOKEN_MAX_HOP_LEN
+        self.STREAM_SCALE_FACTOR = SI.STREAM_SCALE_FACTOR
+        self.STREAM_MEL_CACHE_LEN = SI.STREAM_MEL_CACHE_LEN
+        self.STREAM_SAMPLES_PER_MEL = SI.STREAM_SAMPLES_PER_MEL
+        self.DEFAULT_ODE_STEPS = SI.DEFAULT_ODE_STEPS
+
+        self.config = config
+        self.thinker = SimpleNamespace(
+            embed_tokens=nn.Embedding.from_pretrained(thinker_embed_w.contiguous(), freeze=True)
+        )
+        self.talker_text_embed = nn.Embedding.from_pretrained(
+            talker_text_embed_w.contiguous(), freeze=True
+        )
+        self.talker = talker
+        self.audio_encoder = SimpleNamespace(encoder=SimpleNamespace(config=audio_encoder_cfg))
+        self.audio_processor = audio_processor
+
+        self.lm_head = None
+        self.encode_audio_chunk = None
+        self._fuse_talker_condition = None
+        self.speech_decoder = None
+
+    def inject_audio_features(self, *args, **kwargs):
+        return self._AudioEncoderMixin.inject_audio_features(self, *args, **kwargs)
+
+    @staticmethod
+    def _check_audio_segments(*args, **kwargs):
+        from model.base_model import AudioEncoderMixin
+        return AudioEncoderMixin._check_audio_segments(*args, **kwargs)
+
+    def pick_bridge_hidden(self, thinker_out):
+        return self._SI.pick_bridge_hidden(self, thinker_out)
+
+    @staticmethod
+    def gather_answer_hidden(hidden, answer_mask):
+        from model.model_si import SI
+        return SI.gather_answer_hidden(hidden, answer_mask)
+
+    def build_stream_talker_condition(self, bridge_hidden, text_ids):
+        return self._SI.build_stream_talker_condition(self, bridge_hidden, text_ids)
+
+    def _prep_decode_inputs(self, spk_emb, prompt_speech_tokens, prompt_feat, device, token_mel_ratio):
+        return self._SI._prep_decode_inputs(self, spk_emb, prompt_speech_tokens, prompt_feat, device, token_mel_ratio)
+
+    @staticmethod
+    def _set_ode_steps(flow, k):
+        from model.model_si import SI
+        return SI._set_ode_steps(flow, k)
+
+    @staticmethod
+    def _flow_infer(flow, token, token_len, prompt_token, prompt_token_len,
+                    prompt_feat, prompt_feat_len, embedding, streaming, finalize):
+        from model.model_si import SI
+        return SI._flow_infer(
+            flow, token, token_len, prompt_token, prompt_token_len,
+            prompt_feat, prompt_feat_len, embedding, streaming, finalize,
+        )
+
+    @staticmethod
+    def _hift_infer(hift, mel, cache_source=None, finalize=True):
+        from model.model_si import SI
+        return SI._hift_infer(hift, mel, cache_source=cache_source, finalize=finalize)
+
+
+def _fallback_compile_cfg(core, cfg: dict, stage: str, fb_dev: str) -> dict:
+    """Build a clean compile config for fallback device fb_dev (never leaking NPU_TURBO)."""
+    fb_cfg = copy.deepcopy(cfg)
+    fb_cfg.setdefault('devices', {})
+    fb_cfg['devices'][stage] = fb_dev
+    if not str(fb_dev).upper().startswith('NPU'):
+        fb_cfg['thinker_turbo'] = False
+    return build_compile_configs(core, fb_cfg)[stage]
 
 
 def _build_ov_talker_adapter(model_talker, compiled_talker):
@@ -258,6 +442,7 @@ class OVStreamHandle:
         self._closed = False
         self._in_samples = 0
         self._out_samples = 0
+        self._pcm_lock = threading.Lock()
         self._t_step = 0.0
         self.metrics = LiveMetrics(
             chunk_ms=int(self.cfg['chunk_ms']),
@@ -272,10 +457,21 @@ class OVStreamHandle:
         def _handle_pcm(samples):
             arr = np.asarray(samples, dtype=np.float32).reshape(-1)
             if arr.size:
-                self._out_samples += int(arr.size)
-                self.metrics.out_sec = round(self._out_samples / 24000.0, 2)
+                with self._pcm_lock:
+                    self._out_samples += int(arr.size)
+                    self.metrics.out_sec = round(self._out_samples / 24000.0, 2)
                 if self.on_pcm:
                     self.on_pcm(arr)
+
+        def _async_emit(chunk):
+            if chunk is None:
+                return
+            arr = chunk.detach().float().cpu().numpy().reshape(-1)
+            if arr.size:
+                _handle_pcm(arr)
+
+        def _on_hift_done(_tag, _t_sub, t_start, t_end, _n_samples, _tail):
+            self.metrics.hift_ms = round((t_end - t_start) * 1000.0, 1)
 
         def _handle_trace(ev: dict):
             kind = ev.get('kind')
@@ -289,6 +485,28 @@ class OVStreamHandle:
 
         # Override upstream cuda-only runner lookups cleanly inside session construction
         self._async_hift = None
+        use_async_hift = bool(self.cfg.get('hift_async', True))
+        flow_ctx_sec = self.cfg.get('flow_context_sec')
+
+        def _wrap_decoder(dec):
+            if flow_ctx_sec is not None:
+                dec.capacity = max(1, int(round(float(flow_ctx_sec) * 25)))
+            if use_async_hift:
+                if self._async_hift is not None:
+                    old_ah, self._async_hift = self._async_hift, None
+                    try:
+                        old_ah.drain()
+                    except Exception:                       # noqa: BLE001
+                        pass
+                    try:
+                        old_ah.close()
+                    except Exception:                       # noqa: BLE001
+                        pass
+                ah = AsyncHiFT(dec.hift, emit=_async_emit, max_pending=4, on_done=_on_hift_done)
+                dec.hift = ah
+                self._async_hift = ah
+            return dec
+
         wt = WRITE_THRESHOLDS.get(direction, None)
         with engine._patch_scope():
             self.session = LiveSession(
@@ -312,12 +530,23 @@ class OVStreamHandle:
                 keep_source=False,
                 on_source=lambda _w: None,
             )
-            if self.cfg.get('flow_context_sec') is not None:
-                self.session.decoder.capacity = max(1, int(round(float(self.cfg['flow_context_sec']) * 25)))
-            if self.cfg.get('hift_async', True):
-                self._async_hift = AsyncHiFT(self.session.decoder.hift, emit=lambda _p: None, max_pending=4)
-                self.session.decoder.hift = self._async_hift
+            orig_new_decoder = self.session._new_decoder
+
+            def _wrapped_new_decoder(*a, **kw):
+                return _wrap_decoder(orig_new_decoder(*a, **kw))
+
+            self.session._new_decoder = _wrapped_new_decoder
+            _wrap_decoder(self.session.decoder)
         torch.set_num_threads(int(self.cfg.get('torch_threads') or 2))
+
+    def _stats_snapshot(self):
+        enc = self.engine._ov_encoder
+        enc_s = float(enc.stats.get('sec', 0.0)) if enc is not None else 0.0
+        st_th = getattr(getattr(self.session, 'run', None), 'static', None)
+        th_s = float(sum(st_th.stats.get('sec', {}).values())) if st_th is not None else 0.0
+        hift = self.engine._ov_hift
+        hift_s = (float(hift.stats.get('sec', 0.0)) + float(hift.stats.get('host_sec', 0.0))) if hift is not None else 0.0
+        return enc_s, th_s, hift_s
 
     def push_pcm(self, wav16: np.ndarray):
         if self._closed:
@@ -335,12 +564,23 @@ class OVStreamHandle:
             if ch is None:
                 self.session.reset_after_silence()
                 continue
+            enc0, th0, hf0 = self._stats_snapshot()
             t0 = time.perf_counter()
             self.session.push(ch)
             dt = (time.perf_counter() - t0) * 1000.0
-            if dt > 150.0:
+            enc1, th1, hf1 = self._stats_snapshot()
+            d_enc = (enc1 - enc0) * 1000.0
+            d_th = (th1 - th0) * 1000.0
+            d_hf = (hf1 - hf0) * 1000.0
+            if dt > 150.0 or d_enc > 1.0 or d_th > 1.0:
                 self.metrics.chunks += 1
                 self.metrics.write_ms = round(dt, 1)
+                if d_enc > 0.0:
+                    self.metrics.encoder_ms = round(d_enc, 1)
+                if d_th > 0.0:
+                    self.metrics.thinker_ms = round(d_th, 1)
+                if self._async_hift is None and d_hf > 0.0:
+                    self.metrics.hift_ms = round(d_hf, 1)
                 self.metrics.avail_mem_mb = _sys_avail_mb()
                 if self.on_metrics:
                     self.on_metrics(self.metrics.to_dict())
@@ -416,48 +656,64 @@ class OVLiveEngine:
         self._speaker = None
         self._prompter = None
         self._vad = None
+        self._frontends_speaker_mode = None
         self._keepalive = None
 
     def _log(self, msg: str):
         self.on_log(msg)
 
+    def _has_device(self, dev_id: str) -> bool:
+        return any(d['id'] == dev_id for d in self.available_devices)
+
     def _ensure_host_assets(self):
         if self._model is not None:
             return
-        from types import SimpleNamespace
-        import torch
-        from export.upstream_load import load_flow_hift, load_si
-        from inference.infer_common import setup_runtime
-        from model.speech_decoder import resolve_speech_decoder
+        from transformers import AutoTokenizer
+        from data.stream_tokens import register_stream_tokens, streaming_token_ids
+        from export.upstream_load import load_flow_hift
+        from model.base_model import VoxtralAudioProcessor
+        from model.modeling_streaming_si import StreamingSIConfig
+        from model.voxtral_compat import VoxtralEncoderConfig, VoxtralFeatureExtractor
 
         model_dir = self.cfg.get('model_dir') or os.path.join('models', 'LIVoice-Simul-4B')
         if not os.path.isabs(model_dir):
             model_dir = os.path.join(self.base_dir, model_dir)
-        self._log(f'加载主机端权重壳与 tokenizer：{model_dir}')
-        args = SimpleNamespace(
-            model_dir=model_dir, device='cpu', dtype='bfloat16',
-            cosyvoice_dir=None, cosyvoice_repo=None,
-            no_vocoder=True, no_speaker=True, source_prompt=False, prompt_tokenizer=None,
-        )
-        setup_runtime(args)
-        model = load_si(model_dir, dtype='bfloat16', keep=())
-        # Keep encoder config stub before dropping heavy torch encoder weights
-        enc_cfg = getattr(getattr(model, 'audio_encoder', None), 'encoder', None)
-        enc_cfg = getattr(enc_cfg, 'config', None)
-        model.audio_encoder = SimpleNamespace(encoder=SimpleNamespace(config=enc_cfg))
-        from transformers import AutoProcessor, AutoTokenizer
-        self._tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-        model.audio_processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
-        tok = self._tokenizer
-        self._stream_ids = (
-            tok.convert_tokens_to_ids('<|wait|>'),
-            tok.convert_tokens_to_ids('<|W|>'),
-            tok.convert_tokens_to_ids('<|chunk|>'),
-            tok.convert_tokens_to_ids('<|src_end|>'),
-        )
-        self._model = model
+        cfg_file = os.path.join(model_dir, 'config.json')
+        if not os.path.isdir(model_dir) or not os.path.isfile(cfg_file):
+            raise FileNotFoundError(
+                f'未找到模型目录或 config.json：{model_dir}\n'
+                f'请确认从 C:\\Users\\Trekker-PTL\\livoice_ov 启动，或在配置中指定正确的 model_dir。'
+            )
+
+        t0 = time.perf_counter()
+        self._log(f'加载主机端轻量权重与 tokenizer：{model_dir}')
+        cfg = StreamingSIConfig.from_pretrained(model_dir)
+        tok = AutoTokenizer.from_pretrained(model_dir)
+        register_stream_tokens(tok, capacity=int(cfg.vocab_size))
+        stream_ids = streaming_token_ids(tok)
+        if any(x is None or x < 0 for x in stream_ids):
+            raise RuntimeError(f'流式特殊 token 注册失败：{stream_ids}')
+        audio_processor = VoxtralAudioProcessor(VoxtralFeatureExtractor.from_pretrained(model_dir))
+        enc_cfg = VoxtralEncoderConfig(**cfg.voxtral_audio_config)
+
+        th_emb = _load_safetensor(model_dir, 'thinker_model.model.embed_tokens.weight')
+        tk_txt = _load_safetensor(model_dir, 'talker_text_embed.weight', required=False)
+        if tk_txt is None:
+            tk_txt = th_emb.detach().clone()
+        tk_emb = _load_safetensor(model_dir, 'talker.decoder.embed_tokens.weight')
+        tk_head = _load_safetensor(model_dir, 'talker.llm_decoder.weight')
+
+        talker_shell = _OVHostTalker(cfg, tk_emb, tk_head)
+        self._model = _OVHostSI(cfg, th_emb, tk_txt, talker_shell, enc_cfg, audio_processor)
+        self._tokenizer = tok
+        self._stream_ids = tuple(int(x) for x in stream_ids)
+        t1 = time.perf_counter()
+
         _, self._torch_hift, self._decoder_dir, _ = load_flow_hift(model_dir, keep=('hift',))
-        self._model.talker.speech_embedding = self._model.talker.speech_embedding.to(torch.float32)
+        t2 = time.perf_counter()
+        avail = _sys_avail_mb()
+        mem_s = f'，可用内存 {avail:.0f} MB' if avail is not None else ''
+        self._log(f'主机端加载完成：embed/tok {t1 - t0:.2f}s + HiFT {t2 - t1:.2f}s{mem_s}')
 
     def _compile_stage(self, stage: str, ir_dir: str, device: str, ccfg: dict):
         from runtime.ov_encoder import OVVoxtralEncoder, compile_encoder
@@ -466,31 +722,102 @@ class OVLiveEngine:
         from runtime.ov_talker import OVTalkerBridge, load_meta as talker_meta, make_talker
         from runtime.ov_thinker import OVLmHead, compile_thinker
 
+        if not os.path.isdir(ir_dir):
+            raise FileNotFoundError(f'[{stage}] 未找到 IR 目录：{ir_dir}')
+
         t0 = time.perf_counter()
         if stage == 'encoder':
-            comp = compile_encoder(ir_dir, device=device, config=ccfg, core=self.core)
+            try:
+                comp = compile_encoder(ir_dir, device=device, config=ccfg, core=self.core)
+            except Exception as exc:                        # noqa: BLE001
+                if device.upper() == 'CPU':
+                    raise
+                msg = f'Encoder 在 {device} 编译失败（{exc}），已自动回退至 CPU'
+                self._log(msg)
+                self.warnings.append(msg)
+                device = 'CPU'
+                comp = compile_encoder(
+                    ir_dir, device=device,
+                    config=_fallback_compile_cfg(self.core, self.cfg, 'encoder', device),
+                    core=self.core,
+                )
             self._ov_encoder = OVVoxtralEncoder(compiled=comp)
             self._model.encode_audio_chunk = self._ov_encoder.encode_audio_chunk
         elif stage == 'thinker':
-            self._ov_thinker_comp = compile_thinker(ir_dir, device=device, config=ccfg, core=self.core)
-            self._ov_lm_head = OVLmHead(ir_dir, device=device, core=self.core, config=ccfg)
+            try:
+                self._ov_thinker_comp = compile_thinker(ir_dir, device=device, config=ccfg, core=self.core)
+                self._ov_lm_head = OVLmHead(ir_dir, device=device, core=self.core, config=ccfg)
+            except Exception as exc:                        # noqa: BLE001
+                fb = 'GPU.0' if self._has_device('GPU.0') and device != 'GPU.0' else 'CPU'
+                if device.upper() == fb:
+                    raise
+                fb_ir = ir_dir
+                if fb == 'GPU.0':
+                    cand = os.path.join(self.base_dir, self.cfg.get('ir_root') or 'ir', 'thinker_v5sf')
+                    if os.path.isdir(cand):
+                        fb_ir = cand
+                msg = f'Thinker 在 {device} 编译失败（{exc}），已自动回退至 {fb}'
+                self._log(msg)
+                self.warnings.append(msg)
+                fb_cfg = _fallback_compile_cfg(self.core, self.cfg, 'thinker', fb)
+                self._ov_thinker_comp = compile_thinker(fb_ir, device=fb, config=fb_cfg, core=self.core)
+                self._ov_lm_head = OVLmHead(fb_ir, device=fb, core=self.core, config=fb_cfg)
+                ir_dir = fb_ir
+                device = fb
             self._model.lm_head = self._ov_lm_head
         elif stage == 'talker':
             tm = talker_meta(ir_dir)
-            lens = ('dyn',) if tm.get('dyn_len') else None
-            self._ov_talker_comp = make_talker(ir_dir, device=device, config=ccfg, core=self.core, lens=lens)
-            self._ov_bridge = OVTalkerBridge(ir_dir, device=device, core=self.core, config=ccfg)
+            fb_target = 'GPU.0' if self._has_device('GPU.0') and device != 'GPU.0' else 'CPU'
+            lens = _talker_lens_for_device(tm, device)
+            try:
+                self._ov_talker_comp = make_talker(
+                    ir_dir, device=device, config=ccfg, core=self.core,
+                    lens=lens, fallback_device=fb_target,
+                )
+            except Exception as exc:                        # noqa: BLE001
+                if device.upper() == fb_target:
+                    raise
+                msg = f'Talker 在 {device} 编译失败（{exc}），已自动回退至 {fb_target}'
+                self._log(msg)
+                self.warnings.append(msg)
+                device = fb_target
+                fb_cfg = _fallback_compile_cfg(self.core, self.cfg, 'talker', device)
+                self._ov_talker_comp = make_talker(
+                    ir_dir, device=device, config=fb_cfg, core=self.core,
+                    lens=_talker_lens_for_device(tm, device), fallback_device=None,
+                )
+            actual_dev = self._ov_talker_comp['device']
+            if actual_dev != device:
+                msg = f'Talker 自检未通过（{device}），已自动回退至 {actual_dev}'
+                self._log(msg)
+                self.warnings.append(msg)
+                bridge_cfg = _fallback_compile_cfg(self.core, self.cfg, 'talker', actual_dev)
+                device = actual_dev
+            else:
+                bridge_cfg = ccfg
+            try:
+                self._ov_bridge = OVTalkerBridge(ir_dir, device=device, core=self.core, config=bridge_cfg)
+            except Exception as exc:                        # noqa: BLE001
+                if device.upper() == 'CPU':
+                    raise
+                msg = f'Talker Bridge 在 {device} 编译失败（{exc}），Bridge 已自动回退至 CPU'
+                self._log(msg)
+                self.warnings.append(msg)
+                self._ov_bridge = OVTalkerBridge(
+                    ir_dir, device='CPU', core=self.core,
+                    config=_fallback_compile_cfg(self.core, self.cfg, 'talker', 'CPU'),
+                )
             self._model.talker.decode_graph = _build_ov_talker_adapter(self._model.talker, self._ov_talker_comp)
             self._model._fuse_talker_condition = self._ov_bridge
         elif stage == 'flow':
             try:
                 self._ov_flow = OVFlow(ir_dir, device=device, config=ccfg, core=self.core, buckets='lazy')
             except Exception as exc:                        # noqa: BLE001
-                fb = 'GPU.0' if any(d['id'] == 'GPU.0' for d in self.available_devices) and device != 'GPU.0' else 'CPU'
+                fb = 'GPU.0' if self._has_device('GPU.0') and device != 'GPU.0' else 'CPU'
                 msg = f'Flow 在 {device} 编译失败（{exc}），已自动回退至 {fb}'
                 self._log(msg)
                 self.warnings.append(msg)
-                fb_cfg = {'PERFORMANCE_HINT': 'LATENCY'} if fb != 'CPU' else {'PERFORMANCE_HINT': 'LATENCY', 'INFERENCE_PRECISION_HINT': 'f32'}
+                fb_cfg = _fallback_compile_cfg(self.core, self.cfg, 'flow', fb)
                 self._ov_flow = OVFlow(ir_dir, device=fb, config=fb_cfg, core=self.core, buckets='lazy')
                 device = fb
         elif stage == 'hift':
@@ -501,7 +828,7 @@ class OVLiveEngine:
                 msg = f'HiFT 在 {device} 编译失败（{exc}），已自动回退至 CPU'
                 self._log(msg)
                 self.warnings.append(msg)
-                fb_cfg = {'PERFORMANCE_HINT': 'LATENCY', 'INFERENCE_PRECISION_HINT': 'f32'}
+                fb_cfg = _fallback_compile_cfg(self.core, self.cfg, 'hift', 'CPU')
                 self._ov_hift = OVHiFT(ir_dir, self._torch_hift, device='CPU', config=fb_cfg, core=self.core,
                                        buckets='lazy', on_nan='fallback')
                 device = 'CPU'
@@ -512,24 +839,36 @@ class OVLiveEngine:
     def _load_frontends(self):
         from runtime.ov_frontend import OVCampPlus, OVSileroVad, OVSourcePrompt
 
-        if not self.cfg.get('speaker_follow', True) or not self._decoder_dir:
-            self._speaker = None
-            self._prompter = None
-        else:
-            cp = os.path.join(self._decoder_dir, 'campplus.onnx')
-            st = os.path.join(self._decoder_dir, 'speech_tokenizer_v3.onnx')
-            if os.path.isfile(cp):
-                self._speaker = OVCampPlus(cp, device='CPU', core=self.core, threads=2)
-            if os.path.isfile(st):
-                self._prompter = OVSourcePrompt(st, device='CPU', core=self.core, threads=2)
-        try:
-            self._vad = OVSileroVad(device='CPU', core=self.core)
-        except Exception:                                   # noqa: BLE001
-            self._vad = None
+        want_spk = bool(self.cfg.get('speaker_follow', True)) and bool(self._decoder_dir)
+        if self._frontends_speaker_mode != want_spk:
+            if not want_spk:
+                self._speaker = None
+                self._prompter = None
+            else:
+                cp = os.path.join(self._decoder_dir, 'campplus.onnx')
+                st = os.path.join(self._decoder_dir, 'speech_tokenizer_v3.onnx')
+                if os.path.isfile(cp) and self._speaker is None:
+                    try:
+                        self._speaker = OVCampPlus(cp, device='CPU', core=self.core, threads=2)
+                    except Exception as exc:                # noqa: BLE001
+                        self._log(f'  [frontend] CAMPPlus 加载失败，已跳过音色提取：{exc}')
+                        self._speaker = None
+                if os.path.isfile(st) and self._prompter is None:
+                    try:
+                        self._prompter = OVSourcePrompt(st, device='CPU', core=self.core, threads=2)
+                    except Exception as exc:                # noqa: BLE001
+                        self._log(f'  [frontend] SourcePrompt 加载失败，已跳过源参考：{exc}')
+                        self._prompter = None
+            self._frontends_speaker_mode = want_spk
+        if self._vad is None:
+            try:
+                self._vad = OVSileroVad(device='CPU', core=self.core)
+            except Exception as exc:                        # noqa: BLE001
+                self._log(f'  [frontend] SileroVAD 加载失败，已禁用静音重置：{exc}')
+                self._vad = None
 
     def load(self, cfg: Optional[dict] = None, force: bool = False):
         import torch
-        from contextlib import contextmanager
 
         with self._lock:
             avail_ids = [d['id'] for d in self.available_devices]
@@ -557,6 +896,17 @@ class OVLiveEngine:
             self._model.speech_decoder = (self._ov_flow, self._ov_hift)
             self._load_frontends()
 
+            if self._keepalive is not None:
+                for fn_name in ('close', 'stop'):
+                    fn = getattr(self._keepalive, fn_name, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:                   # noqa: BLE001
+                            pass
+                        break
+                self._keepalive = None
+
             ka_ms = float(self.cfg.get('gpu_keepalive_ms') or 0.0)
             tk_dev = self.active_devices.get('talker', 'CPU')
             if ka_ms > 0 and tk_dev.upper().startswith('GPU'):
@@ -567,8 +917,6 @@ class OVLiveEngine:
                     interval_ms=ka_ms,
                     guard_ms=float(self.cfg.get('gpu_keepalive_guard_ms') or 120.0),
                 )
-            else:
-                self._keepalive = None
 
             self._loaded = True
             self._log(f'OV 引擎已就绪：{self.active_devices}')

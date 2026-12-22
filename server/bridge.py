@@ -205,6 +205,7 @@ class BridgeApp:
             st = await loop.run_in_executor(self._executor, self.engine.reconfigure, merged)
             save_config(st['config'])
         except Exception as exc:                            # noqa: BLE001
+            log.exception('POST /api/config failed')
             return web.json_response({'ok': False, 'error': repr(exc)}, status=500)
         return web.json_response({
             'ok': True,
@@ -278,20 +279,28 @@ class BridgeApp:
                             patch['chunk_ms'] = int(data['chunk_ms'])
                         if data.get('direction'):
                             patch['direction'] = str(data['direction'])
-                        if patch:
-                            cur = self.engine.status_dict()['config']
-                            merged = _merge_config_patch(cur, patch)
-                            await loop.run_in_executor(self._executor, self.engine.reconfigure, merged)
-                        direction = str(data.get('direction') or self.engine.status_dict()['config']['direction'])
-                        session = await loop.run_in_executor(
-                            self._executor,
-                            lambda: self.engine.create_session(
-                                direction=direction,
-                                on_text=emit_text,
-                                on_pcm=emit_pcm,
-                                on_metrics=emit_metrics,
-                            ),
-                        )
+                        try:
+                            if patch:
+                                cur = self.engine.status_dict()['config']
+                                merged = _merge_config_patch(cur, patch)
+                                await loop.run_in_executor(self._executor, self.engine.reconfigure, merged)
+                            direction = str(data.get('direction') or self.engine.status_dict()['config']['direction'])
+                            session = await loop.run_in_executor(
+                                self._executor,
+                                lambda: self.engine.create_session(
+                                    direction=direction,
+                                    on_text=emit_text,
+                                    on_pcm=emit_pcm,
+                                    on_metrics=emit_metrics,
+                                ),
+                            )
+                        except Exception as exc:                    # noqa: BLE001
+                            log.exception('WS start failed')
+                            if owns_busy:
+                                self.busy = False
+                                owns_busy = False
+                            await send_json({'event': 'error', 'message': f'{type(exc).__name__}: {exc}'})
+                            continue
                         st = self.engine.status_dict()
                         await send_json({
                             'event': 'ready',
@@ -322,7 +331,11 @@ class BridgeApp:
                         if len(pcm_bytes) >= 2:
                             n = (len(pcm_bytes) // 2) * 2
                             samples = np.frombuffer(pcm_bytes[:n], dtype='<i2').astype(np.float32) / 32768.0
-                            await loop.run_in_executor(self._executor, session.push_pcm, samples)
+                            try:
+                                await loop.run_in_executor(self._executor, session.push_pcm, samples)
+                            except Exception as exc:                # noqa: BLE001
+                                log.exception('WS push_pcm failed')
+                                await send_json({'event': 'error', 'message': f'{type(exc).__name__}: {exc}'})
                 elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
                     break
         finally:
