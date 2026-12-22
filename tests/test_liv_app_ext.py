@@ -720,3 +720,31 @@ def test_dual_thinker_repeat_guard_and_stage2_pipeline():
     h.close()
     assert h._closed is True
     assert order == [1, 2, 3]
+
+
+def test_gui_push_audio_and_infer_loop():
+    import queue
+    import threading
+    from app.gui import LIVoiceDesktopApp
+
+    app = object.__new__(LIVoiceDesktopApp)
+    app._running = True
+    app._audio_in_q = queue.Queue(maxsize=16)
+    seen = []
+
+    class _FakeSess:
+        def push_pcm(self, wav16):
+            seen.append(wav16.copy())
+
+    t = threading.Thread(target=app._infer_loop, args=(_FakeSess(), app._audio_in_q), daemon=True)
+    t.start()
+    chunk1 = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+    chunk2 = np.array([-0.1, 0.0], dtype=np.float32)
+    app._push_audio(chunk1)
+    app._push_audio(chunk2)
+    app._audio_in_q.put(None)
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+    merged = np.concatenate(seen)
+    assert merged.dtype == np.float32
+    assert np.allclose(merged, np.concatenate([chunk1, chunk2]))
