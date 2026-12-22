@@ -122,6 +122,8 @@ class Worker:
         self.pace = dict(calls=0, misses=0, late=[], wall=0.0)
         self._last_end = None
         self._last_gap_s = None
+        self._pings_prev = 0
+        self._last_gap_pings = None
         self.trace = []
 
     def add(self, key, dt):
@@ -144,10 +146,17 @@ class Worker:
                 gap = t_before - self._last_end
                 self._last_gap_s = gap
                 self.add('idle_gap_ms', gap)
+                if self.keepalive is not None:
+                    self._last_gap_pings = self.keepalive.pings - self._pings_prev
+                else:
+                    self._last_gap_pings = None
             else:
                 self._last_gap_s = None
+                self._last_gap_pings = None
             self.one()
             self._last_end = time.perf_counter()
+            if self.keepalive is not None:
+                self._pings_prev = self.keepalive.pings
             self.pace['calls'] += 1
             if self.yield_s and stop.wait(self.yield_s):
                 break
@@ -168,6 +177,8 @@ class Worker:
         p, self.pace = self.pace, dict(calls=0, misses=0, late=[], wall=0.0)
         self._last_end = None
         self._last_gap_s = None
+        self._pings_prev = 0
+        self._last_gap_pings = None
         out = {k: stats(v) for k, v in s.items()}
         out['_pace'] = dict(period_ms=round(self.period * 1000, 2), yield_ms=round(self.yield_s * 1000, 2),
                             calls=p['calls'], misses=p['misses'],
@@ -493,6 +504,7 @@ class SpeechChainWorker(Worker):
                 w=w_idx,
                 pos=pos0,
                 gap_ms=round(self._last_gap_s * 1000, 1) if self._last_gap_s is not None else None,
+                gap_pings=self._last_gap_pings if self.keepalive is not None else None,
                 prefill_ms=round(sum(pf) * 1000, 2) if pf else None,
                 step_p50_ms=round(float(np.median(st)) * 1000, 2) if st else None,
                 step_max_ms=round(max(st) * 1000, 2) if st else None,
@@ -672,6 +684,8 @@ def main():
                     help='LIV-017: idle-only GPU keepalive ping interval ms during pacing waits; 0 = off')
     ap.add_argument('--gpu_keepalive_dim', type=int, default=512,
                     help='LIV-017: square matmul dim for GPU keepalive op')
+    ap.add_argument('--gpu_keepalive_guard_ms', type=float, default=120.0,
+                    help='LIV-018: stop firing keepalive pings within this many ms of deadline to prevent overshoot')
     ap.add_argument('--trace', action='store_true',
                     help='LIV-017: record per-WRITE trace (gap_ms, prefill_ms, step_p50/max, flow_ms, write_ms)')
     a = ap.parse_args()
@@ -795,10 +809,12 @@ def main():
         if ka_target is not None:
             from runtime.gpu_keepalive import GPUKeepAlive
             ka = GPUKeepAlive(device=ka_target.device, core=core, interval_ms=a.gpu_keepalive_ms,
-                              dim=a.gpu_keepalive_dim)
+                              dim=a.gpu_keepalive_dim, guard_ms=a.gpu_keepalive_guard_ms)
             ka_target.keepalive = ka
             res['gpu_keepalive'] = dict(worker=ka_target.name, device=ka_target.device,
                                         interval_ms=a.gpu_keepalive_ms, dim=a.gpu_keepalive_dim,
+                                        guard_ms=a.gpu_keepalive_guard_ms,
+                                        compile_config=ka.compile_config,
                                         compile_sec=ka.compile_sec)
     if a.trace:
         for w in workers:
