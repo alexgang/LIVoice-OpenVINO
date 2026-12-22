@@ -90,6 +90,19 @@ async function fetchDevices() {
     for (const s of STAGES) {
       fillSelectOptions(el(`dev_${s}`), avail, cfgDevs[s] || 'CPU');
     }
+    if (Array.isArray(data.directions) && data.directions.length) {
+      const dirSel = el('direction');
+      const keepDir = dirSel.value || (data.config && data.config.direction) || 'en2zh';
+      const labels = data.direction_labels || {};
+      dirSel.innerHTML = '';
+      for (const d of data.directions) {
+        const opt = document.createElement('option');
+        opt.value = d;
+        opt.textContent = labels[d] || d;
+        dirSel.appendChild(opt);
+      }
+      dirSel.value = data.directions.includes(keepDir) ? keepDir : data.directions[0];
+    }
     if (data.config) {
       el('encoderCoreType').value = data.config.encoder_core_type || 'ECORE_ONLY';
       el('hiftCoreType').value = data.config.hift_core_type || 'PCORE_ONLY';

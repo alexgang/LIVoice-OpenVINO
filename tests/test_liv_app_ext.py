@@ -528,3 +528,107 @@ def test_ov_stream_handle_fade_and_silence_finish_helpers():
     assert 0 < lim['start_soft'] <= lim['start_hard'] < lim['switch_hard'] <= 1024
     assert lim['start_soft'] < lim['switch_soft'] <= lim['switch_hard']
     assert lim['min_context'] > 0
+
+
+def test_all_ten_directions_config_bridge_and_extension():
+    from runtime import device_config as dc
+    from runtime.patch import MockLiveEngine
+
+    expected = (
+        'en2zh', 'zh2en', 'zh2ja', 'ja2zh', 'zh2ko',
+        'ko2zh', 'en2ja', 'ja2en', 'en2ko', 'ko2en',
+    )
+    assert len(dc.DIRECTIONS) == 10
+    assert tuple(dc.DIRECTIONS) == expected
+    for d in expected:
+        assert d in dc.DIRECTION_LABELS
+        res, warns = dc.validate_config({'direction': d}, available_ids=['CPU'])
+        assert res['direction'] == d
+        assert not any('direction=' in w for w in warns)
+
+    # Mock engine produces target-language text for new directions (e.g. zh2ko, ja2en)
+    eng = MockLiveEngine()
+    eng.load()
+    for d in ('zh2ko', 'ja2en'):
+        texts, pcms = [], []
+        sess = eng.create_session(direction=d, on_text=texts.append, on_pcm=pcms.append)
+        wav = (np.sin(2 * np.pi * 440 * np.arange(44000) / 16000) * 0.1).astype(np.float32)
+        sess.push_pcm(wav)
+        sess.finish()
+        assert len(texts) >= 1 and len(pcms) >= 1
+
+    # Extension popup lists all 10 directions
+    popup_html = (ROOT / 'extension' / 'popup.html').read_text(encoding='utf-8')
+    for d in expected:
+        assert f'<option value="{d}">' in popup_html
+
+    # Bridge /api/devices exposes all 10 directions and labels
+    aiohttp = pytest.importorskip('aiohttp')
+    from aiohttp import test_utils
+    from server.bridge import BridgeApp
+
+    async def _run():
+        bridge = BridgeApp(eng, host='127.0.0.1', port=0)
+        async with test_utils.TestServer(bridge.make_aiohttp_app()) as srv:
+            async with test_utils.TestClient(srv) as client:
+                r = await client.get('/api/devices')
+                assert r.status == 200
+                data = await r.json()
+                assert tuple(data['directions']) == expected
+                for d in expected:
+                    assert d in data['direction_labels']
+
+    import sys
+    if sys.platform == 'win32':
+        loop = asyncio.SelectorEventLoop()
+        try:
+            loop.run_until_complete(_run())
+        finally:
+            loop.close()
+    else:
+        asyncio.run(_run())
+
+
+def test_wasapi_decode_and_loopback_probe():
+    import sys
+    import time
+    from app.audio_io import WasapiLoopbackCapture, _decode_wasapi_buffer, has_wasapi_loopback
+
+    # Float32 stereo -> mono average
+    f32 = np.array([[0.5, -0.5], [0.2, 0.6]], dtype='<f4')
+    dec_f32 = _decode_wasapi_buffer(f32.tobytes(), channels=2, bits=32, is_float=True)
+    assert np.allclose(dec_f32, np.array([0.0, 0.4], dtype=np.float32), atol=1e-6)
+
+    # Int16 stereo -> mono
+    i16 = np.array([[16384, 16384], [-16384, 0]], dtype='<i2')
+    dec_i16 = _decode_wasapi_buffer(i16.tobytes(), channels=2, bits=16, is_float=False)
+    assert np.allclose(dec_i16, np.array([0.5, -0.25], dtype=np.float32), atol=1e-4)
+
+    # Int24 stereo (signed LE): +0x400000 (+0.5) and -0x400000 (-0.5)
+    raw24 = bytes([
+        0x00, 0x00, 0x40, 0x00, 0x00, 0x40,
+        0x00, 0x00, 0xC0, 0x00, 0x00, 0xC0,
+    ])
+    dec_i24 = _decode_wasapi_buffer(raw24, channels=2, bits=24, is_float=False)
+    assert np.allclose(dec_i24, np.array([0.5, -0.5], dtype=np.float32), atol=1e-5)
+
+    # Int32 mono
+    i32 = np.array([1073741824, -1073741824], dtype='<i4')
+    dec_i32 = _decode_wasapi_buffer(i32.tobytes(), channels=1, bits=32, is_float=False)
+    assert np.allclose(dec_i32, np.array([0.5, -0.5], dtype=np.float32), atol=1e-6)
+
+    avail = has_wasapi_loopback()
+    assert isinstance(avail, bool)
+    if sys.platform == 'win32' and avail:
+        chunks = []
+        cap = WasapiLoopbackCapture(chunks.append, sample_rate=16000, chunk_ms=100)
+        cap.start()
+        try:
+            t_end = time.perf_counter() + 0.5
+            while not chunks and time.perf_counter() < t_end:
+                time.sleep(0.02)
+        finally:
+            cap.stop()
+        assert len(chunks) >= 1
+        assert chunks[0].dtype == np.float32
+        assert chunks[0].size > 0

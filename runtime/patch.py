@@ -408,9 +408,10 @@ class MockStreamHandle:
     """Simulated simultaneous translation stream (zero model weights)."""
 
     _PHRASES = {
-        'en2zh': ['正在', '实时', '同声传译', '测试流输出，', '当前', '运行正常。'],
-        'zh2en': ['Streaming ', 'simultaneous ', 'translation ', 'demo output, ', 'pipeline ', 'is active. '],
-        'zh2ja': ['リアル', 'タイム', '同時通訳', 'デモ出力、', '正常に', '動作中です。'],
+        'zh': ['正在', '实时', '同声传译', '测试流输出，', '当前', '运行正常。'],
+        'en': ['Streaming ', 'simultaneous ', 'translation ', 'demo output, ', 'pipeline ', 'is active. '],
+        'ja': ['リアル', 'タイム', '同時通訳', 'デモ出力、', '正常に', '動作中です。'],
+        'ko': ['실시간 ', '동시통역 ', '데모 출력, ', '현재 ', '정상 ', '작동 중입니다. '],
     }
 
     def __init__(self, engine: 'MockLiveEngine', *, direction: str,
@@ -432,7 +433,8 @@ class MockStreamHandle:
         self.metrics = LiveMetrics(chunk_ms=self.chunk_ms, active_devices=dict(self.cfg['devices']))
 
     def _emit_chunk(self, wav_chunk: np.ndarray):
-        phrases = self._PHRASES.get(self.direction, self._PHRASES['en2zh'])
+        tgt = self.direction.split('2')[-1] if '2' in self.direction else 'zh'
+        phrases = self._PHRASES.get(tgt, self._PHRASES['zh'])
         piece = phrases[self._idx % len(phrases)]
         is_write = True
         self._idx += 1

@@ -31,6 +31,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app.audio_io import (  # noqa: E402
+    WasapiLoopbackCapture,
     WavFileStreamer,
     WinMMMicCapture,
     WinMMPCMPlayer,
@@ -43,6 +44,7 @@ from runtime.device_config import (  # noqa: E402
     CUSTOM_PRESET_KEY,
     CUSTOM_PRESET_LABEL,
     DIRECTIONS,
+    DIRECTION_LABELS,
     PRESETS,
     STAGES,
     STAGE_LABELS,
@@ -165,7 +167,12 @@ class LIVoiceDesktopApp:
         self.flow_ctx_var = tk.StringVar(value=str(self.cfg.get('flow_context_sec', 7.4)))
         self.ka_var = tk.StringVar(value=str(int(float(self.cfg.get('gpu_keepalive_ms', 0)))))
         self.torch_thr_var = tk.StringVar(value=str(int(self.cfg.get('torch_threads', 2))))
-        self.dir_var = tk.StringVar(value=self.cfg.get('direction', 'en2zh'))
+        self.dir_labels = [DIRECTION_LABELS.get(d, d) for d in DIRECTIONS]
+        self.dir_code_to_label = {d: DIRECTION_LABELS.get(d, d) for d in DIRECTIONS}
+        self.dir_label_to_code = {DIRECTION_LABELS.get(d, d): d for d in DIRECTIONS}
+        self.dir_var = tk.StringVar(
+            value=self.dir_code_to_label.get(self.cfg.get('direction', 'en2zh'), self.dir_labels[0])
+        )
         self.spk_var = tk.BooleanVar(value=bool(self.cfg.get('speaker_follow', True)))
 
         self.input_devs = list_input_devices()
@@ -297,8 +304,8 @@ class LIVoiceDesktopApp:
         ctrl_row = ttk.Frame(io_box)
         ctrl_row.pack(fill='x', pady=(6, 2))
         ttk.Label(ctrl_row, text='翻译方向:').pack(side='left')
-        ttk.Combobox(ctrl_row, textvariable=self.dir_var, values=list(DIRECTIONS),
-                     state='readonly', width=8).pack(side='left', padx=(4, 10))
+        ttk.Combobox(ctrl_row, textvariable=self.dir_var, values=self.dir_labels,
+                     state='readonly', width=16).pack(side='left', padx=(4, 10))
         ttk.Checkbutton(ctrl_row, text='音色跟随', variable=self.spk_var).pack(side='left', padx=4)
         ttk.Checkbutton(ctrl_row, text='扬声器播放', variable=self.play_audio_var,
                         command=self._on_audio_toggle).pack(side='left', padx=4)
@@ -348,6 +355,10 @@ class LIVoiceDesktopApp:
         telem.pack(fill='x')
         ttk.Label(telem, textvariable=self.telemetry_var, font=('Consolas', 9)).pack(side='left')
 
+    def _selected_direction(self) -> str:
+        val = self.dir_var.get()
+        return self.dir_label_to_code.get(val, val.split(' ', 1)[0])
+
     # ------------------------------------------------------------------ Config helpers
     def collect_config(self) -> dict:
         cfg = dict(self.cfg)
@@ -361,7 +372,7 @@ class LIVoiceDesktopApp:
         cfg['thinker_turbo'] = bool(self.turbo_var.get())
         cfg['gpu_high_priority'] = bool(self.gpu_hi_var.get())
         cfg['chunk_ms'] = int(self.chunk_var.get())
-        cfg['direction'] = self.dir_var.get()
+        cfg['direction'] = self._selected_direction()
         cfg['speaker_follow'] = bool(self.spk_var.get())
         try:
             cfg['flow_context_sec'] = float(self.flow_ctx_var.get())
@@ -392,13 +403,16 @@ class LIVoiceDesktopApp:
             self.flow_ctx_var.set(str(cfg.get('flow_context_sec', 7.4)))
             self.ka_var.set(str(int(float(cfg.get('gpu_keepalive_ms', 0)))))
             self.torch_thr_var.set(str(int(cfg.get('torch_threads', 2))))
+            dcode = cfg.get('direction', 'en2zh')
+            self.dir_var.set(self.dir_code_to_label.get(dcode, self.dir_labels[0]))
         finally:
             self._suppress_trace = False
         self._refresh_warnings()
 
     def _bind_config_traces(self):
         for v in (*self.stage_vars.values(), self.enc_core_var, self.hift_core_var,
-                  self.hift_async_var, self.turbo_var, self.gpu_hi_var, self.chunk_var):
+                  self.hift_async_var, self.turbo_var, self.gpu_hi_var, self.chunk_var,
+                  self.src_mode_var, self.play_audio_var):
             v.trace_add('write', lambda *_: (None if self._suppress_trace else self._refresh_warnings()))
 
     def _on_preset_selected(self, _ev=None):
@@ -423,6 +437,10 @@ class LIVoiceDesktopApp:
                 self.preset_var.set(want_label)
             finally:
                 self._suppress_trace = False
+        if self.src_mode_var.get() == 'system' and self.play_audio_var.get():
+            warns = list(warns) + [
+                '系统声音内录与扬声器播放同时开启在单声卡上可能产生回声循环，建议取消「扬声器播放」仅看字幕或使用独立输出设备'
+            ]
         if warns:
             self.warn_var.set('⚠ ' + '；'.join(warns))
             self.warn_lbl.configure(foreground='#B45309')
@@ -510,14 +528,14 @@ class LIVoiceDesktopApp:
         self.player.start()
         try:
             self.session = self.engine.create_session(
-                direction=self.dir_var.get(),
+                direction=self._selected_direction(),
                 on_text=lambda d: self._ui_q.put(('text', d)),
                 on_pcm=lambda pcm: self._on_session_pcm(pcm),
                 on_metrics=lambda m: self._ui_q.put(('metrics', m)),
             )
         except Exception as exc:                            # noqa: BLE001
             log_path = _write_gui_log(f'创建会话失败:\n{traceback.format_exc()}')
-            self.player.stop()
+            self.player.stop(drain=False)
             self.player = None
             messagebox.showerror('启动失败', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}')
             return
@@ -525,6 +543,13 @@ class LIVoiceDesktopApp:
             sel = self.mic_var.get()
             dev_id = next((d['id'] for d in self.input_devs if d['name'] == sel), -1)
             self.source_runner = WinMMMicCapture(self._push_audio, device_id=dev_id)
+        elif mode == 'system':
+            if self.play_audio_var.get():
+                self._log_caption('[提示：已开启系统声音内录 + 扬声器播放，如出现回声请取消勾选「扬声器播放」]\n')
+            self.source_runner = WasapiLoopbackCapture(
+                self._push_audio,
+                on_error=lambda exc: self._ui_q.put(('session_error', f'WASAPI 内录异常: {exc}')),
+            )
         else:
             self.source_runner = WavFileStreamer(
                 wav_path,
@@ -533,10 +558,31 @@ class LIVoiceDesktopApp:
                 realtime=bool(self.realtime_var.get()),
             )
         self._running = True
+        try:
+            self.source_runner.start()
+        except Exception as exc:                            # noqa: BLE001
+            self._running = False
+            log_path = _write_gui_log(f'启动音频输入失败:\n{traceback.format_exc()}')
+            sr, self.source_runner = self.source_runner, None
+            sess, self.session = self.session, None
+            pl, self.player = self.player, None
+            if sr is not None:
+                try:
+                    sr.stop()
+                except Exception:                           # noqa: BLE001
+                    pass
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:                           # noqa: BLE001
+                    pass
+            if pl is not None:
+                pl.stop(drain=False)
+            messagebox.showerror('音频启动失败', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}')
+            return
         self.start_btn.configure(state='disabled')
         self.stop_btn.configure(state='normal')
         self.status_var.set('同传进行中…')
-        self.source_runner.start()
 
     def _push_audio(self, wav16):
         if self.session is not None and self._running:

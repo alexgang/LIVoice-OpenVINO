@@ -17,7 +17,25 @@ from typing import Dict, List, Optional, Tuple
 
 STAGES = ('encoder', 'thinker', 'talker', 'flow', 'hift')
 CORE_TYPES = ('ANY_CORE', 'PCORE_ONLY', 'ECORE_ONLY')
-DIRECTIONS = ('en2zh', 'zh2en', 'zh2ja')
+DIRECTIONS = (
+    'en2zh', 'zh2en',
+    'zh2ja', 'ja2zh',
+    'zh2ko', 'ko2zh',
+    'en2ja', 'ja2en',
+    'en2ko', 'ko2en',
+)
+DIRECTION_LABELS = {
+    'en2zh': 'en2zh (英 → 中)',
+    'zh2en': 'zh2en (中 → 英)',
+    'zh2ja': 'zh2ja (中 → 日)',
+    'ja2zh': 'ja2zh (日 → 中)',
+    'zh2ko': 'zh2ko (中 → 韩)',
+    'ko2zh': 'ko2zh (韩 → 中)',
+    'en2ja': 'en2ja (英 → 日)',
+    'ja2en': 'ja2en (日 → 英)',
+    'en2ko': 'en2ko (英 → 韩)',
+    'ko2en': 'ko2en (韩 → 英)',
+}
 CHUNK_OPTIONS = (2560, 1920)
 
 STAGE_LABELS = {
