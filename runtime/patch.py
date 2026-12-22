@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import os
 import queue
@@ -35,6 +36,8 @@ from runtime.device_config import (
     save_config,
     validate_config,
 )
+
+log = logging.getLogger('livoice_ov.patch')
 
 UPSTREAM = os.path.join(REPO_ROOT, 'third_party', 'LIVoice-Simul')
 for _p in (REPO_ROOT, UPSTREAM):
@@ -119,6 +122,25 @@ def _dual_thinker_limits(max_len: int) -> dict:
     sw_hard = max(sw_soft, int(max_len * 0.8125))
     return dict(start_soft=s_soft, start_hard=s_hard, switch_soft=sw_soft, switch_hard=sw_hard,
                 min_context=max(32, int(max_len * 0.125)))
+
+
+_TALKER_SENTENCE_RESET_POS = 1024
+_TALKER_HARD_RESET_POS = 2048
+_SENTENCE_END_CHARS = ('.', '?', '!', '。', '？', '！')
+_TRAILING_QUOTES = '"\'”’»）)]」』 '
+
+
+def _should_reset_talker(talker_pos: int, piece: str, guard_reason: Optional[str]) -> Optional[str]:
+    """Decide whether to reset Talker KV after a WRITE (without touching Flow acoustic state)."""
+    if guard_reason:
+        return 'guard'
+    if talker_pos >= _TALKER_HARD_RESET_POS:
+        return 'hard'
+    if talker_pos >= _TALKER_SENTENCE_RESET_POS:
+        tail = (piece or '').rstrip().rstrip(_TRAILING_QUOTES).rstrip()
+        if tail.endswith(_SENTENCE_END_CHARS):
+            return 'sentence'
+    return None
 
 
 def _talker_lens_for_device(tm: dict, device: str):
@@ -625,6 +647,7 @@ class OVStreamHandle:
         self._fade_pos = _FADE_IN_24K.size
         self.write_log: List[dict] = []
         self.guard_triggers = 0
+        self.talker_resets: Dict[str, int] = {'guard': 0, 'sentence': 0, 'hard': 0}
         self._t_step = 0.0
         self.metrics = LiveMetrics(
             chunk_ms=int(self.cfg['chunk_ms']),
@@ -904,9 +927,9 @@ class OVStreamHandle:
             self.write_log.append(entry)
             if guard_reason:
                 self.guard_triggers += 1
-                self.engine._log(
-                    f'  [guard] WRITE #{wid} 触发 Talker 保护：{guard_reason} '
-                    f'(cond={clen}, codes={codes})'
+                log.warning(
+                    'WRITE #%d triggered Talker guard=%s (cond=%d, codes=%d, talker_pos=%s)',
+                    wid, guard_reason, clen, codes, entry['talker_pos'],
                 )
             if sess.flush_write_tail and sess.talker.last_stop_reason == 'fill' and not self._abort.is_set():
                 sess.decoder.flush_write(emit)
@@ -918,6 +941,31 @@ class OVStreamHandle:
             del sess.talker.decoded[:-10]
             if sess.dual and graph is not None:
                 graph.finish_write(sess.talker.last_stop_reason)
+            if not self._abort.is_set():
+                cur_pos = int(graph.pos) if graph is not None else 0
+                reset_why = _should_reset_talker(cur_pos, piece, guard_reason)
+                if reset_why is not None:
+                    self._reset_talker_state()
+                    self.talker_resets[reset_why] = self.talker_resets.get(reset_why, 0) + 1
+                    entry['talker_reset'] = reset_why
+
+    def _reset_talker_state(self):
+        """Reset Talker KV/RoPE to pos=0 while keeping Flow's acoustic window & speaker ref intact."""
+        sess = self.session
+        if sess is None:
+            return
+        from model.model_si import TalkerStreamState
+        graph = sess.talker.graph
+        if graph is not None:
+            graph.reset()
+        pin_sos = bool(getattr(graph, 'pin_sos', True)) if graph is not None else True
+        new_talker = TalkerStreamState(sess.model.talker, ring=True, pin_sos=pin_sos)
+        new_talker.graph = graph
+        sess.talker = new_talker
+        sess.previous_talker_write = (0, None)
+        if sess.talker_history is not None:
+            sess.talker_history.clear()
+        sess._sentence_reset_pending = False
 
     def _drain_speech(self, timeout: float = 60.0):
         t = self._speech_thread
@@ -1031,6 +1079,7 @@ class OVStreamHandle:
             'in_sec': self.metrics.in_sec,
             'out_sec': self.metrics.out_sec,
             'guard_triggers': self.guard_triggers,
+            'talker_resets': dict(self.talker_resets),
             'write_log': list(self.write_log),
             'active_devices': dict(self.metrics.active_devices or {}),
             'keepalive': self._ka_stats,

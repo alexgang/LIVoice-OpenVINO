@@ -748,3 +748,62 @@ def test_gui_push_audio_and_infer_loop():
     merged = np.concatenate(seen)
     assert merged.dtype == np.float32
     assert np.allclose(merged, np.concatenate([chunk1, chunk2]))
+
+
+def test_talker_periodic_and_guard_reset():
+    import types
+    import torch
+    from runtime.patch import OVStreamHandle, _OVHostTalker, _should_reset_talker
+
+    assert _should_reset_talker(147, '早上好，', 'ras_collapse') == 'guard'
+    assert _should_reset_talker(800, '这是一句话。', None) is None
+    assert _should_reset_talker(1024, '这是一句话。', None) == 'sentence'
+    assert _should_reset_talker(1200, 'Done!”', None) == 'sentence'
+    assert _should_reset_talker(1200, '还在句中，', None) is None
+    assert _should_reset_talker(2048, '还在句中，', None) == 'hard'
+
+    cfg = types.SimpleNamespace(
+        talker_sos_token=6561,
+        talker_eos_token=6562,
+        talker_task_token=6563,
+        talker_fill_token=6564,
+        speech_token_size=6561,
+        talker_vocab_size=6565,
+    )
+    tk_emb = torch.ones(6565, 8, dtype=torch.float32) * 0.5
+    tk_head = torch.zeros(6565, 8, dtype=torch.float32)
+    talker = _OVHostTalker(cfg, tk_emb, tk_head)
+
+    class _FakeGraph:
+        def __init__(self):
+            self.pos = 1500
+            self.pin_sos = True
+            self.visible_start = torch.tensor(42, dtype=torch.long)
+            self.reset_calls = 0
+
+        def reset(self):
+            self.pos = 0
+            self.visible_start.zero_()
+            self.reset_calls += 1
+
+    graph = _FakeGraph()
+    decoder_sentinel = object()
+    h = object.__new__(OVStreamHandle)
+    h.session = types.SimpleNamespace(
+        model=types.SimpleNamespace(talker=talker),
+        talker=types.SimpleNamespace(graph=graph, decoded=[1, 2, 3]),
+        decoder=decoder_sentinel,
+        previous_talker_write=(1400, 50),
+        talker_history=[(1, 2)],
+        _sentence_reset_pending=True,
+    )
+    h._reset_talker_state()
+    assert graph.reset_calls == 1
+    assert graph.pos == 0
+    assert int(graph.visible_start) == 0
+    assert h.session.previous_talker_write == (0, None)
+    assert h.session.talker_history == []
+    assert h.session._sentence_reset_pending is False
+    assert h.session.talker.pending is not None
+    assert h.session.talker.pending.shape == (1, 1, 8)
+    assert h.session.decoder is decoder_sentinel
