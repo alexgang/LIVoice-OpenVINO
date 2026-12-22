@@ -16,7 +16,9 @@ LIV-018 fixes:
   `pings_gt_50ms`) and deadline overshoot counters (`overshoots`,
   `overshoot_max_ms`).
 """
+import threading
 import time
+from contextlib import contextmanager
 
 
 class GPUKeepAlive:
@@ -218,3 +220,112 @@ class GPUKeepAlive:
             overshoots=int(ovs),
             overshoot_max_ms=round(ov_max * 1000.0, 2) if ovs else 0.0,
         )
+
+
+class BackgroundGPUKeepAlive:
+    """Idle-only background wrapper around GPUKeepAlive for live streaming sessions.
+
+    - `enter_busy()` never blocks on driver pings (only increments depth under a lock).
+    - While idle (`busy_depth == 0`), sleeps `interval_s` then submits a non-blocking
+      async ping (`start_async` + short `wait_for` poll); unfinished pings stay
+      in-flight and are harvested on the next idle tick or `close()`.
+    """
+
+    def __init__(self, keepalive: GPUKeepAlive):
+        self.ka = keepalive
+        self._cond = threading.Condition()
+        self._running = False
+        self._busy_depth = 0
+        self._thread = None
+
+    @property
+    def is_running(self) -> bool:
+        t = self._thread
+        return self._running and t is not None and t.is_alive()
+
+    def start(self):
+        with self._cond:
+            if self._running and self._thread is not None and self._thread.is_alive():
+                return
+            self._running = True
+            self._thread = threading.Thread(
+                target=self._loop, name='gpu-keepalive', daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 2.0):
+        with self._cond:
+            self._running = False
+            self._cond.notify_all()
+            t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=timeout)
+        with self._cond:
+            alive = self._thread is not None and self._thread.is_alive()
+            if not alive:
+                self._thread = None
+        if not alive:
+            try:
+                self.ka.close()
+            except Exception:                               # noqa: BLE001
+                pass
+
+    close = stop
+
+    def enter_busy(self):
+        with self._cond:
+            self._busy_depth += 1
+
+    def exit_busy(self):
+        with self._cond:
+            if self._busy_depth > 0:
+                self._busy_depth -= 1
+            if self._busy_depth == 0:
+                self._cond.notify_all()
+
+    @contextmanager
+    def busy(self):
+        self.enter_busy()
+        try:
+            yield
+        finally:
+            self.exit_busy()
+
+    def _loop(self):
+        ka = self.ka
+        try:
+            while True:
+                with self._cond:
+                    while self._running and self._busy_depth > 0:
+                        self._cond.wait()
+                    if not self._running:
+                        return
+                    self._cond.wait(timeout=ka.interval_s)
+                    if not self._running or self._busy_depth > 0:
+                        continue
+                if ka._inflight:
+                    try:
+                        ka._poll_inflight(0.0)
+                    except Exception:                       # noqa: BLE001
+                        pass
+                    continue
+                if ka.async_ping:
+                    try:
+                        ka._inflight_t0 = time.perf_counter()
+                        ka.req.start_async()
+                        ka._inflight = True
+                        poll_s = min(0.005, max(0.001, ka.interval_s * 0.25))
+                        if not ka._poll_inflight(poll_s):
+                            ka.deferred += 1
+                    except Exception:                       # noqa: BLE001
+                        ka._inflight = False
+                else:
+                    try:
+                        ka.ping()
+                    except Exception:                       # noqa: BLE001
+                        pass
+        finally:
+            try:
+                ka.close()
+            except Exception:                               # noqa: BLE001
+                pass

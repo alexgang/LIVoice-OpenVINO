@@ -64,6 +64,8 @@ PRESETS: Dict[str, dict] = {
         'torch_threads': 2,
         'chunk_ms': 2560,
         'flow_context_sec': 7.4,
+        'gpu_keepalive_ms': 25.0,
+        'gpu_keepalive_guard_ms': 25.0,
     },
     'igpu_cpu': {
         'label': '集显 + CPU (无 NPU 机型)',
@@ -82,6 +84,8 @@ PRESETS: Dict[str, dict] = {
         'torch_threads': 2,
         'chunk_ms': 2560,
         'flow_context_sec': 7.4,
+        'gpu_keepalive_ms': 25.0,
+        'gpu_keepalive_guard_ms': 25.0,
     },
     'cpu_only': {
         'label': '全 CPU 兼容模式',
@@ -100,6 +104,8 @@ PRESETS: Dict[str, dict] = {
         'torch_threads': 2,
         'chunk_ms': 2560,
         'flow_context_sec': 7.4,
+        'gpu_keepalive_ms': 0.0,
+        'gpu_keepalive_guard_ms': 25.0,
     },
 }
 
@@ -197,8 +203,8 @@ def default_config(available_ids: Optional[List[str]] = None) -> dict:
         'torch_threads': int(p['torch_threads']),
         'chunk_ms': int(p['chunk_ms']),
         'flow_context_sec': float(p['flow_context_sec']),
-        'gpu_keepalive_ms': 0.0,
-        'gpu_keepalive_guard_ms': 120.0,
+        'gpu_keepalive_ms': float(p['gpu_keepalive_ms']),
+        'gpu_keepalive_guard_ms': float(p['gpu_keepalive_guard_ms']),
         'direction': 'en2zh',
         'speaker_follow': True,
         'ir_root': 'ir',
@@ -216,7 +222,8 @@ def apply_preset(cfg: dict, preset_key: str) -> dict:
     out['preset'] = preset_key
     out['devices'] = copy.deepcopy(p['devices'])
     for k in ('encoder_core_type', 'hift_core_type', 'hift_async', 'thinker_turbo',
-              'gpu_high_priority', 'torch_threads', 'chunk_ms', 'flow_context_sec'):
+              'gpu_high_priority', 'torch_threads', 'chunk_ms', 'flow_context_sec',
+              'gpu_keepalive_ms', 'gpu_keepalive_guard_ms'):
         out[k] = p[k]
     return out
 
@@ -304,8 +311,10 @@ def validate_config(cfg: Optional[dict], available_ids: Optional[List[str]] = No
     out['gpu_high_priority'] = bool(out.get('gpu_high_priority', True))
     out['speaker_follow'] = bool(out.get('speaker_follow', True))
     out['flow_context_sec'] = max(2.0, min(12.0, float(out.get('flow_context_sec') or 7.4)))
-    out['gpu_keepalive_ms'] = max(0.0, float(out.get('gpu_keepalive_ms') or 0.0))
-    out['gpu_keepalive_guard_ms'] = max(0.0, float(out.get('gpu_keepalive_guard_ms') or 120.0))
+    ka_ms_raw = out.get('gpu_keepalive_ms')
+    out['gpu_keepalive_ms'] = max(0.0, float(base['gpu_keepalive_ms'] if ka_ms_raw is None else ka_ms_raw))
+    ka_g_raw = out.get('gpu_keepalive_guard_ms')
+    out['gpu_keepalive_guard_ms'] = max(0.0, float(25.0 if ka_g_raw is None else ka_g_raw))
 
     # Validate each stage device against availability; keep user's NPU/iGPU/CPU choice
     # when the device is present and emit non-blocking advisory tips for experimental combos.

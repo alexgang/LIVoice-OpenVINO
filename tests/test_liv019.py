@@ -81,3 +81,112 @@ def test_concurrency_liv019_cli_defaults_and_hift_props():
     assert "'--gpu_keepalive_guard_ms', type=float, default=25.0" in src
     assert "'--gpu_keepalive_sync'" in src
     assert 'hift_compiled_properties' in src
+
+
+def test_background_gpu_keepalive_idle_busy_and_stalled_nonblocking():
+    from runtime.gpu_keepalive import BackgroundGPUKeepAlive
+
+    ka = GPUKeepAlive(device='CPU', interval_ms=15.0, guard_ms=25.0, rows=4, dim=16)
+    bg = BackgroundGPUKeepAlive(ka)
+    try:
+        bg.start()
+        assert bg.is_running is True
+        time.sleep(0.08)
+        assert ka.pings >= 2
+
+        with bg.busy():
+            time.sleep(0.02)
+            p0 = ka.pings
+            time.sleep(0.08)
+            assert ka.pings == p0
+
+        time.sleep(0.08)
+        assert ka.pings > p0
+
+        class _StalledReq:
+            def __init__(self):
+                self.t0 = 0.0
+                self.stall_s = 0.20
+
+            def start_async(self):
+                self.t0 = time.perf_counter()
+
+            def wait_for(self, ms):
+                rem = (self.t0 + self.stall_s) - time.perf_counter()
+                if rem <= 0:
+                    return True
+                if ms > 0:
+                    time.sleep(min(rem, ms / 1000.0))
+                return (time.perf_counter() - self.t0) >= self.stall_s
+
+            def wait(self):
+                rem = (self.t0 + self.stall_s) - time.perf_counter()
+                if rem > 0:
+                    time.sleep(rem)
+
+            def infer(self):
+                self.start_async()
+                self.wait()
+
+        ka.req = _StalledReq()
+        time.sleep(0.04)
+        t0 = time.perf_counter()
+        with bg.busy():
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < 30.0, f'enter_busy blocked for {dt_ms:.1f} ms'
+    finally:
+        bg.stop()
+
+    assert bg.is_running is False
+    st = ka.take_stats()
+    assert st['overshoots'] == 0
+
+
+def test_device_config_and_live_host_keepalive_wiring():
+    from runtime import device_config as dc
+    from runtime.patch import _OVHostSI
+
+    cfg_ptl = dc.default_config(['CPU', 'GPU.0', 'NPU'])
+    assert cfg_ptl['gpu_keepalive_ms'] == 25.0
+    assert cfg_ptl['gpu_keepalive_guard_ms'] == 25.0
+
+    cfg_cpu = dc.default_config(['CPU'])
+    assert cfg_cpu['gpu_keepalive_ms'] == 0.0
+
+    applied_ptl = dc.apply_preset(cfg_cpu, 'panther_lake_optimal')
+    assert applied_ptl['gpu_keepalive_ms'] == 25.0
+    applied_cpu = dc.apply_preset(cfg_ptl, 'cpu_only')
+    assert applied_cpu['gpu_keepalive_ms'] == 0.0
+
+    disabled, _ = dc.validate_config(
+        {'gpu_keepalive_ms': 0.0}, available_ids=['CPU', 'GPU.0', 'NPU'],
+    )
+    assert disabled['gpu_keepalive_ms'] == 0.0
+
+    events = []
+
+    class _Keeper:
+        def busy(self):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _cm():
+                events.append('enter')
+                try:
+                    yield
+                finally:
+                    events.append('exit')
+
+            return _cm()
+
+    class _DummySI:
+        def _flow_infer(self, *args, **kwargs):
+            events.append('infer')
+            return 'ok'
+
+    host = object.__new__(_OVHostSI)
+    host._gpu_keeper = _Keeper()
+    host._SI = _DummySI()
+    res = host._flow_infer(None, None, None, None, None, None, None, None, True, False)
+    assert res == 'ok'
+    assert events == ['enter', 'infer', 'exit']

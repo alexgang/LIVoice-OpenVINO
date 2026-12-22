@@ -17,6 +17,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional
@@ -177,6 +178,7 @@ class _OVHostTalker:
         self.stop_token_ids = list(range(int(config.speech_token_size), int(config.talker_vocab_size)))
         self._ov_talker = None
         self.decode_graph = None
+        self._gpu_keeper = None
         self._SITalker = SITalker
 
     @property
@@ -195,95 +197,97 @@ class _OVHostTalker:
     def stream_generate(self, state, cond_chunk=None, finalize=False,
                         max_speech_tokens=750, top_k=25, top_p=0.8,
                         win_size=10, tau_r=0.1, input_observer=None):
-        if finalize:
+        ctx = self._gpu_keeper.busy() if self._gpu_keeper is not None else nullcontext()
+        with ctx:
+            if finalize:
+                state.guard_stop_reason = None
+                yield from self._SITalker.stream_generate(
+                    self, state, cond_chunk=cond_chunk, finalize=True,
+                    max_speech_tokens=max_speech_tokens, top_k=top_k, top_p=top_p,
+                    win_size=win_size, tau_r=tau_r, input_observer=input_observer,
+                )
+                return
+
+            import torch
+
+            dtype = state.dtype
+            pieces = []
+            if cond_chunk is not None:
+                pieces.append(cond_chunk.to(dtype))
+                state.cond_consumed += cond_chunk.size(1)
+            if state.pending is not None:
+                pieces.insert(0, state.pending)
+                state.pending = None
+            if not pieces:
+                return
+
+            lm_input = torch.cat(pieces, dim=1)
+            cond_len = int(cond_chunk.size(1)) if cond_chunk is not None else 0
+            adaptive_cap = _adaptive_talker_cap(cond_len, max_speech_tokens)
+            state.n_seg += 1
+            state.last_stop_reason = None
             state.guard_stop_reason = None
-            yield from self._SITalker.stream_generate(
-                self, state, cond_chunk=cond_chunk, finalize=True,
-                max_speech_tokens=max_speech_tokens, top_k=top_k, top_p=top_p,
-                win_size=win_size, tau_r=tau_r, input_observer=input_observer,
-            )
-            return
+            seg_tokens: List[int] = []
+            ras_history: List[tuple] = []
 
-        import torch
-
-        dtype = state.dtype
-        pieces = []
-        if cond_chunk is not None:
-            pieces.append(cond_chunk.to(dtype))
-            state.cond_consumed += cond_chunk.size(1)
-        if state.pending is not None:
-            pieces.insert(0, state.pending)
-            state.pending = None
-        if not pieces:
-            return
-
-        lm_input = torch.cat(pieces, dim=1)
-        cond_len = int(cond_chunk.size(1)) if cond_chunk is not None else 0
-        adaptive_cap = _adaptive_talker_cap(cond_len, max_speech_tokens)
-        state.n_seg += 1
-        state.last_stop_reason = None
-        state.guard_stop_reason = None
-        seg_tokens: List[int] = []
-        ras_history: List[tuple] = []
-
-        with torch.inference_mode():
-            for _ in range(adaptive_cap + 1):
-                if input_observer is not None:
-                    input_observer(lm_input)
-                if state.graph is not None:
-                    hidden = (state.graph.step(lm_input) if lm_input.size(1) == 1
-                              else state.graph.prefill(lm_input))
-                else:
-                    out = self.backbone(
-                        inputs_embeds=lm_input,
-                        past_key_values=state.past_key_values,
-                        use_cache=True,
+            with torch.inference_mode():
+                for _ in range(adaptive_cap + 1):
+                    if input_observer is not None:
+                        input_observer(lm_input)
+                    if state.graph is not None:
+                        hidden = (state.graph.step(lm_input) if lm_input.size(1) == 1
+                                  else state.graph.prefill(lm_input))
+                    else:
+                        out = self.backbone(
+                            inputs_embeds=lm_input,
+                            past_key_values=state.past_key_values,
+                            use_cache=True,
+                        )
+                        state.past_key_values = out.past_key_values
+                        hidden = out.last_hidden_state
+                    logp = self.llm_decoder(hidden[:, -1]).log_softmax(dim=-1)
+                    step_trace: list = []
+                    token = self._ras_sampling(
+                        logp[0], state.decoded, top_k, top_p, win_size, tau_r,
+                        ignore_eos=True, allow_tokens=(self.fill_token,),
+                        trace=step_trace,
                     )
-                    state.past_key_values = out.past_key_values
-                    hidden = out.last_hidden_state
-                logp = self.llm_decoder(hidden[:, -1]).log_softmax(dim=-1)
-                step_trace: list = []
-                token = self._ras_sampling(
-                    logp[0], state.decoded, top_k, top_p, win_size, tau_r,
-                    ignore_eos=True, allow_tokens=(self.fill_token,),
-                    trace=step_trace,
-                )
-                ext_trace = getattr(state, 'sampling_trace', None)
-                if ext_trace is not None and step_trace:
-                    ext_trace.extend(step_trace)
-                if step_trace:
-                    _primary, _tok, used_fb, metrics = step_trace[0]
-                    ras_history.append((bool(used_fb), float(metrics[3])))
-                if token == self.fill_token:
-                    state.n_fill += 1
-                    state.last_stop_reason = 'fill'
-                    state.seg_lens.append(len(seg_tokens))
-                    return
-                if token == self.eos_token:
-                    state.finished = True
-                    state.last_stop_reason = 'eos'
-                    state.seg_lens.append(len(seg_tokens))
-                    return
-                reason = _detect_talker_collapse(
-                    seg_tokens, token, cond_len, adaptive_cap, ras_history=ras_history,
-                )
-                if reason is not None:
-                    # Stop cleanly before yielding or appending token: previous token
-                    # is already in KV and state.pending is None, matching a fill stop.
-                    state.guard_stop_reason = reason
-                    state.n_fill += 1
-                    state.last_stop_reason = 'fill'
-                    state.seg_lens.append(len(seg_tokens))
-                    return
-                state.decoded.append(token)
-                seg_tokens.append(int(token))
-                yield token
-                lm_input = self.speech_embedding.weight[token].reshape(1, 1, -1).to(dtype)
+                    ext_trace = getattr(state, 'sampling_trace', None)
+                    if ext_trace is not None and step_trace:
+                        ext_trace.extend(step_trace)
+                    if step_trace:
+                        _primary, _tok, used_fb, metrics = step_trace[0]
+                        ras_history.append((bool(used_fb), float(metrics[3])))
+                    if token == self.fill_token:
+                        state.n_fill += 1
+                        state.last_stop_reason = 'fill'
+                        state.seg_lens.append(len(seg_tokens))
+                        return
+                    if token == self.eos_token:
+                        state.finished = True
+                        state.last_stop_reason = 'eos'
+                        state.seg_lens.append(len(seg_tokens))
+                        return
+                    reason = _detect_talker_collapse(
+                        seg_tokens, token, cond_len, adaptive_cap, ras_history=ras_history,
+                    )
+                    if reason is not None:
+                        # Stop cleanly before yielding or appending token: previous token
+                        # is already in KV and state.pending is None, matching a fill stop.
+                        state.guard_stop_reason = reason
+                        state.n_fill += 1
+                        state.last_stop_reason = 'fill'
+                        state.seg_lens.append(len(seg_tokens))
+                        return
+                    state.decoded.append(token)
+                    seg_tokens.append(int(token))
+                    yield token
+                    lm_input = self.speech_embedding.weight[token].reshape(1, 1, -1).to(dtype)
 
-        state.guard_stop_reason = 'ratio_cap'
-        state.n_fill += 1
-        state.last_stop_reason = 'fill'
-        state.seg_lens.append(len(seg_tokens))
+            state.guard_stop_reason = 'ratio_cap'
+            state.n_fill += 1
+            state.last_stop_reason = 'fill'
+            state.seg_lens.append(len(seg_tokens))
 
     def _ras_sampling(self, *args, **kwargs):
         return self._SITalker._ras_sampling(self, *args, **kwargs)
@@ -332,6 +336,7 @@ class _OVHostSI:
         self.encode_audio_chunk = None
         self._fuse_talker_condition = None
         self.speech_decoder = None
+        self._gpu_keeper = None
 
     def inject_audio_features(self, *args, **kwargs):
         return self._AudioEncoderMixin.inject_audio_features(self, *args, **kwargs)
@@ -360,14 +365,14 @@ class _OVHostSI:
         from model.model_si import SI
         return SI._set_ode_steps(flow, k)
 
-    @staticmethod
-    def _flow_infer(flow, token, token_len, prompt_token, prompt_token_len,
+    def _flow_infer(self, flow, token, token_len, prompt_token, prompt_token_len,
                     prompt_feat, prompt_feat_len, embedding, streaming, finalize):
-        from model.model_si import SI
-        return SI._flow_infer(
-            flow, token, token_len, prompt_token, prompt_token_len,
-            prompt_feat, prompt_feat_len, embedding, streaming, finalize,
-        )
+        ctx = self._gpu_keeper.busy() if self._gpu_keeper is not None else nullcontext()
+        with ctx:
+            return self._SI._flow_infer(
+                flow, token, token_len, prompt_token, prompt_token_len,
+                prompt_feat, prompt_feat_len, embedding, streaming, finalize,
+            )
 
     @staticmethod
     def _hift_infer(hift, mel, cache_source=None, finalize=True):
@@ -591,6 +596,8 @@ class OVStreamHandle:
         self.on_pcm = on_pcm
         self.on_metrics = on_metrics
         self._closed = False
+        self._ka_bg = None
+        self._ka_stats = None
         self._in_samples = 0
         self._out_samples = 0
         self._pcm_lock = threading.Lock()
@@ -725,6 +732,14 @@ class OVStreamHandle:
 
             self.session._new_decoder = _wrapped_new_decoder
             _wrap_decoder(self.session.decoder)
+        if engine._keepalive is not None:
+            from runtime.gpu_keepalive import BackgroundGPUKeepAlive
+            self._ka_bg = BackgroundGPUKeepAlive(engine._keepalive)
+            if engine._model is not None:
+                engine._model._gpu_keeper = self._ka_bg
+                if getattr(engine._model, 'talker', None) is not None:
+                    engine._model.talker._gpu_keeper = self._ka_bg
+            self._ka_bg.start()
         torch.set_num_threads(int(self.cfg.get('torch_threads') or 2))
 
     def _stats_snapshot(self):
@@ -810,11 +825,30 @@ class OVStreamHandle:
             'guard_triggers': self.guard_triggers,
             'write_log': list(self.write_log),
             'active_devices': dict(self.metrics.active_devices or {}),
+            'keepalive': self._ka_stats,
         }
 
     def close(self):
         if not self._closed:
             self._closed = True
+            model = getattr(self.engine, '_model', None)
+            if model is not None:
+                model._gpu_keeper = None
+                talker = getattr(model, 'talker', None)
+                if talker is not None:
+                    talker._gpu_keeper = None
+            if self._ka_bg is not None:
+                try:
+                    self._ka_bg.stop()
+                except Exception:                           # noqa: BLE001
+                    pass
+                ka = getattr(self.engine, '_keepalive', None)
+                if ka is not None:
+                    try:
+                        self._ka_stats = ka.take_stats()
+                    except Exception:                       # noqa: BLE001
+                        pass
+                self._ka_bg = None
             if self._async_hift is not None:
                 try:
                     self._async_hift.close()
@@ -1121,15 +1155,23 @@ class OVLiveEngine:
                 self._keepalive = None
 
             ka_ms = float(self.cfg.get('gpu_keepalive_ms') or 0.0)
-            tk_dev = self.active_devices.get('talker', 'CPU')
-            if ka_ms > 0 and tk_dev.upper().startswith('GPU'):
+            ka_g_raw = self.cfg.get('gpu_keepalive_guard_ms')
+            ka_guard = float(25.0 if ka_g_raw is None else ka_g_raw)
+            ka_dev = next(
+                (self.active_devices.get(st, '') for st in ('talker', 'flow')
+                 if str(self.active_devices.get(st, '')).upper().startswith('GPU')),
+                None,
+            )
+            if ka_ms > 0 and ka_dev:
                 from runtime.gpu_keepalive import GPUKeepAlive
                 self._keepalive = GPUKeepAlive(
-                    device=tk_dev,
+                    device=ka_dev,
                     core=self.core,
                     interval_ms=ka_ms,
-                    guard_ms=float(self.cfg.get('gpu_keepalive_guard_ms') or 120.0),
+                    guard_ms=ka_guard,
+                    async_ping=True,
                 )
+                self._log(f'  GPU 异步保活已就绪：{ka_dev} (interval={ka_ms:.0f}ms, guard={ka_guard:.0f}ms)')
 
             self._loaded = True
             self._log(f'OV 引擎已就绪：{self.active_devices}')
