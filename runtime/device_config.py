@@ -13,10 +13,21 @@ from __future__ import annotations
 import copy
 import json
 import os
+import tempfile
 from typing import Dict, List, Optional, Tuple
 
+APP_VERSION = '1.3.0'
 STAGES = ('encoder', 'thinker', 'talker', 'flow', 'hift')
 CORE_TYPES = ('ANY_CORE', 'PCORE_ONLY', 'ECORE_ONLY')
+BG_DELAY_OPTIONS = (8, 10, 12, 15)
+NPU_CACHE_MODES = ('OPTIMIZE_SIZE', 'OPTIMIZE_SPEED')
+AUDIO_CHANNEL_MODES = ('orig_left', 'dub_left', 'mix')
+AUDIO_CHANNEL_LABELS = {
+    'orig_left': '左原音 / 右配音 (推荐)',
+    'dub_left': '左配音 / 右原音',
+    'mix': '双耳混合',
+}
+_CACHE_DISABLE_TOKENS = {'off', 'none', '0', 'false', 'disable', 'disabled'}
 DIRECTIONS = (
     'en2zh', 'zh2en',
     'zh2ja', 'ja2zh',
@@ -178,6 +189,72 @@ def probe_devices(core=None, include_dgpu: bool = False) -> List[dict]:
     return [_format_device_entry('CPU', 'CPU (Fallback)')]
 
 
+def _env_path_override(var_name: str) -> Optional[str]:
+    val = os.environ.get(var_name)
+    if val and str(val).strip():
+        return os.path.expanduser(str(val).strip())
+    return None
+
+
+def _device_cache_subdir(device: str) -> str:
+    du = str(device or 'CPU').upper()
+    if du.startswith('NPU'):
+        return 'npu_cache'
+    if du.startswith('GPU'):
+        return 'gpu_cache'
+    return 'cpu_cache'
+
+
+def default_device_cache_dir(device: str, explicit: Optional[str] = None) -> Optional[str]:
+    """Return a writable user-scope CACHE_DIR for NPU/GPU/CPU (never inside REPO_ROOT)."""
+    raw = str(explicit).strip() if explicit and str(explicit).strip() else None
+    if raw is None:
+        env_val = os.environ.get('LIVOICE_CACHE_DIR')
+        if env_val is not None and env_val.strip():
+            raw = env_val.strip()
+    if raw is not None and raw.lower() in _CACHE_DISABLE_TOKENS:
+        return None
+
+    subdir = _device_cache_subdir(device)
+    candidates: List[str] = []
+    if raw is not None:
+        base_exp = os.path.expanduser(raw)
+        if subdir == 'npu_cache':
+            candidates.append(base_exp)
+        else:
+            candidates.append(os.path.join(base_exp, subdir.replace('_cache', '')))
+    else:
+        local_base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+        if local_base and local_base != '~' and os.path.isabs(local_base):
+            candidates.append(os.path.join(local_base, 'LIVoiceOV', subdir))
+        tmp_base = tempfile.gettempdir()
+        if tmp_base and os.path.isabs(tmp_base):
+            candidates.append(os.path.join(tmp_base, 'LIVoiceOV', subdir))
+
+    repo_norm = os.path.normcase(os.path.abspath(REPO_ROOT))
+    for cand in candidates:
+        cand_abs = os.path.abspath(cand)
+        if raw is None:
+            cand_norm = os.path.normcase(cand_abs)
+            if cand_norm == repo_norm or cand_norm.startswith(repo_norm + os.sep):
+                continue
+        try:
+            os.makedirs(cand_abs, exist_ok=True)
+            probe = os.path.join(cand_abs, f'.write_probe.{os.getpid()}')
+            with open(probe, 'wb') as f:
+                f.write(b'ok')
+            os.remove(probe)
+            return cand_abs
+        except Exception:                                   # noqa: BLE001
+            continue
+    return None
+
+
+def default_npu_cache_dir(explicit: Optional[str] = None) -> Optional[str]:
+    """Backward-compatible helper returning the writable NPU CACHE_DIR."""
+    return default_device_cache_dir('NPU', explicit)
+
+
 def default_config(available_ids: Optional[List[str]] = None) -> dict:
     """Choose the best preset matching available_ids and return a complete config dict."""
     if available_ids is None:
@@ -205,10 +282,27 @@ def default_config(available_ids: Optional[List[str]] = None) -> dict:
         'flow_context_sec': float(p['flow_context_sec']),
         'gpu_keepalive_ms': float(p['gpu_keepalive_ms']),
         'gpu_keepalive_guard_ms': float(p['gpu_keepalive_guard_ms']),
+        'cache_enabled': True,
+        'cache_mode': 'OPTIMIZE_SIZE',
+        'npu_cache_enabled': True,
+        'npu_cache_mode': 'OPTIMIZE_SIZE',
+        'npu_cache_dir': '',
+        'gpu_cache_enabled': True,
+        'cpu_cache_enabled': True,
+        'prewarm_buckets': True,
+        'output_device_name': '',
+        'audio_channel_mode': 'orig_left',
         'direction': 'en2zh',
         'speaker_follow': True,
-        'ir_root': 'ir',
-        'model_dir': os.path.join('models', 'LIVoice-Simul-4B'),
+        'bg_keep': False,
+        'bg_device': 'CPU',
+        'bg_core_type': 'ANY_CORE',
+        'bg_threads': 4,
+        'bg_delay_sec': 12.0,
+        'bg_duck_db': -4.0,
+        'bg_vocals_to_engine': False,
+        'ir_root': _env_path_override('LIVOICE_IR_DIR') or 'ir',
+        'model_dir': _env_path_override('LIVOICE_MODELS_DIR') or os.path.join('models', 'LIVoice-Simul-4B'),
         'ir_overrides': {},
     }
 
@@ -237,7 +331,11 @@ def _abs_path(path: str, base_dir: Optional[str]) -> str:
 def resolve_ir_paths(cfg: dict, base_dir: Optional[str] = None) -> Dict[str, str]:
     """Resolve the OpenVINO IR directory for each of the 5 stages."""
     base = base_dir or REPO_ROOT
-    ir_root = _abs_path(cfg.get('ir_root') or 'ir', base)
+    env_ir = _env_path_override('LIVOICE_IR_DIR')
+    raw_ir_root = cfg.get('ir_root') or 'ir'
+    if env_ir and raw_ir_root == 'ir':
+        raw_ir_root = env_ir
+    ir_root = _abs_path(raw_ir_root, base)
     overrides = cfg.get('ir_overrides') or {}
     devs = cfg.get('devices') or {}
     chunk_ms = int(cfg.get('chunk_ms') or 2560)
@@ -315,6 +413,65 @@ def validate_config(cfg: Optional[dict], available_ids: Optional[List[str]] = No
     out['gpu_keepalive_ms'] = max(0.0, float(base['gpu_keepalive_ms'] if ka_ms_raw is None else ka_ms_raw))
     ka_g_raw = out.get('gpu_keepalive_guard_ms')
     out['gpu_keepalive_guard_ms'] = max(0.0, float(25.0 if ka_g_raw is None else ka_g_raw))
+    env_cdir = (os.environ.get('LIVOICE_CACHE_DIR') or '').strip()
+    env_cmode = (os.environ.get('LIVOICE_NPU_CACHE_MODE') or '').strip()
+    cache_en = bool(out.get('cache_enabled', out.get('npu_cache_enabled', True)))
+    npu_en = bool(out.get('npu_cache_enabled', cache_en))
+    gpu_en = bool(out.get('gpu_cache_enabled', cache_en))
+    cpu_en = bool(out.get('cpu_cache_enabled', cache_en))
+    if env_cdir.lower() in _CACHE_DISABLE_TOKENS or env_cmode.lower() in _CACHE_DISABLE_TOKENS:
+        cache_en = npu_en = gpu_en = cpu_en = False
+    out['cache_enabled'] = cache_en
+    out['npu_cache_enabled'] = npu_en
+    out['gpu_cache_enabled'] = gpu_en
+    out['cpu_cache_enabled'] = cpu_en
+    cmode_raw = env_cmode.upper() if (env_cmode and env_cmode.upper() in NPU_CACHE_MODES) else str(out.get('cache_mode') or out.get('npu_cache_mode') or 'OPTIMIZE_SIZE').strip().upper()
+    if cmode_raw not in NPU_CACHE_MODES:
+        warnings.append(f'cache_mode={cmode_raw!r} 无效，已回退为 OPTIMIZE_SIZE')
+        cmode_raw = 'OPTIMIZE_SIZE'
+    out['cache_mode'] = cmode_raw
+    out['npu_cache_mode'] = cmode_raw
+    out['npu_cache_dir'] = str(out.get('npu_cache_dir') or '').strip()
+    out['prewarm_buckets'] = bool(out.get('prewarm_buckets', True))
+    out['output_device_name'] = str(out.get('output_device_name') or '').strip()
+    ch_mode = str(out.get('audio_channel_mode') or 'orig_left').strip()
+    if ch_mode not in AUDIO_CHANNEL_MODES:
+        warnings.append(f'audio_channel_mode={ch_mode!r} 无效，已回退为 orig_left')
+        ch_mode = 'orig_left'
+    out['audio_channel_mode'] = ch_mode
+
+    # Validate BGM separation settings (Phase 1: htdemucs on CPU / GPU.0 f32, no NPU)
+    out['bg_keep'] = bool(out.get('bg_keep', False))
+    bg_dev = str(out.get('bg_device') or 'CPU').strip()
+    if bg_dev.upper().startswith('NPU'):
+        warnings.append('提示：BGM 分离 (htdemucs) 暂不支持 NPU，已自动回退至 CPU')
+        bg_dev = 'CPU'
+    elif avail and bg_dev not in avail:
+        warnings.append(f'BGM 分离指定的设备 {bg_dev} 在本机不可用，已回退至 CPU')
+        bg_dev = 'CPU'
+    if bg_dev.upper().startswith('GPU') and any(
+        str(out['devices'].get(s) or '').upper().startswith('GPU') for s in ('talker', 'flow')
+    ):
+        warnings.append('提示：BGM 分离选 iGPU (f32) 额外占用约 2.7 GB 内存并与 Talker/Flow 争抢集显，推荐保持默认 CPU (4 线程)')
+    out['bg_device'] = bg_dev
+    bg_ct = str(out.get('bg_core_type') or 'ANY_CORE').strip().upper()
+    if bg_ct not in CORE_TYPES:
+        warnings.append(f'bg_core_type={bg_ct!r} 无效，已回退为 ANY_CORE')
+        bg_ct = 'ANY_CORE'
+    out['bg_core_type'] = bg_ct
+    try:
+        out['bg_threads'] = max(0, int(out.get('bg_threads') or 0))
+    except Exception:                                       # noqa: BLE001
+        out['bg_threads'] = 0
+    try:
+        out['bg_delay_sec'] = max(6.0, min(20.0, float(out.get('bg_delay_sec', 12.0))))
+    except Exception:                                       # noqa: BLE001
+        out['bg_delay_sec'] = 12.0
+    try:
+        out['bg_duck_db'] = max(-24.0, min(0.0, float(out.get('bg_duck_db', -4.0))))
+    except Exception:                                       # noqa: BLE001
+        out['bg_duck_db'] = -4.0
+    out['bg_vocals_to_engine'] = bool(out.get('bg_vocals_to_engine', False))
 
     # Validate each stage device against availability; keep user's NPU/iGPU/CPU choice
     # when the device is present and emit non-blocking advisory tips for experimental combos.
@@ -342,6 +499,14 @@ def validate_config(cfg: Optional[dict], available_ids: Optional[List[str]] = No
     )
     out['preset'] = matched_preset
 
+    # Normalize persisted absolute paths when a portable package has been moved
+    if out.get('model_dir') and os.path.isabs(str(out['model_dir'])) and not os.path.isdir(str(out['model_dir'])):
+        warnings.append(f'配置的 model_dir 不存在（{out["model_dir"]}），已重置为默认相对路径 models/LIVoice-Simul-4B')
+        out['model_dir'] = _env_path_override('LIVOICE_MODELS_DIR') or os.path.join('models', 'LIVoice-Simul-4B')
+    if out.get('ir_root') and os.path.isabs(str(out['ir_root'])) and not os.path.isdir(str(out['ir_root'])):
+        warnings.append(f'配置的 ir_root 不存在（{out["ir_root"]}），已重置为默认相对路径 ir')
+        out['ir_root'] = _env_path_override('LIVOICE_IR_DIR') or 'ir'
+
     # Non-fatal IR directory check
     if ir_root is not None:
         check_cfg = dict(out, ir_root=ir_root)
@@ -355,18 +520,19 @@ def validate_config(cfg: Optional[dict], available_ids: Optional[List[str]] = No
     return out, warnings
 
 
-def _cpu_supported_props(core) -> set:
-    try:
-        return set(core.get_property('CPU', 'SUPPORTED_PROPERTIES'))
-    except Exception:                                       # noqa: BLE001
-        return set()
-
-
-def _gpu_supported_props(core, device: str) -> set:
+def _device_supported_props(core, device: str) -> set:
     try:
         return set(core.get_property(device, 'SUPPORTED_PROPERTIES'))
     except Exception:                                       # noqa: BLE001
         return set()
+
+
+def _cpu_supported_props(core) -> set:
+    return _device_supported_props(core, 'CPU')
+
+
+def _gpu_supported_props(core, device: str) -> set:
+    return _device_supported_props(core, device)
 
 
 def build_compile_configs(core, cfg: dict) -> Dict[str, dict]:
@@ -375,12 +541,32 @@ def build_compile_configs(core, cfg: dict) -> Dict[str, dict]:
 
     devs = cfg.get('devices') or {}
     cpu_props = _cpu_supported_props(core) if core is not None else set()
+    global_cache_en = bool(cfg.get('cache_enabled', True))
+    cache_mode = str(cfg.get('cache_mode') or cfg.get('npu_cache_mode') or 'OPTIMIZE_SIZE').strip().upper()
+    if cache_mode not in NPU_CACHE_MODES:
+        cache_mode = 'OPTIMIZE_SIZE'
+    explicit_dir = cfg.get('npu_cache_dir') or None
     out: Dict[str, dict] = {}
     for stage in STAGES:
         dev = str(devs.get(stage) or 'CPU')
         du = dev.upper()
         turbo = bool(cfg.get('thinker_turbo', True)) if du.startswith('NPU') else False
         c, _ = compile_config(core, dev, turbo=turbo) if core is not None else ({'PERFORMANCE_HINT': 'LATENCY'}, {})
+        want_cache = False
+        if du.startswith('NPU'):
+            want_cache = global_cache_en and bool(cfg.get('npu_cache_enabled', True))
+        elif du.startswith('GPU'):
+            want_cache = global_cache_en and bool(cfg.get('gpu_cache_enabled', True))
+        elif du == 'CPU':
+            want_cache = global_cache_en and bool(cfg.get('cpu_cache_enabled', True))
+        if want_cache:
+            cdir = default_device_cache_dir(dev, explicit_dir)
+            if cdir:
+                dev_props = _device_supported_props(core, dev) if core is not None else set()
+                if not dev_props or 'CACHE_DIR' in dev_props or du == 'CPU':
+                    c['CACHE_DIR'] = cdir
+                    if not dev_props or 'CACHE_MODE' in dev_props:
+                        c['CACHE_MODE'] = cache_mode
         if du.startswith('GPU') and cfg.get('gpu_high_priority', True):
             gp = _gpu_supported_props(core, dev) if core is not None else set()
             if not gp or 'GPU_HOST_TASK_PRIORITY' in gp:
@@ -408,10 +594,18 @@ def build_compile_configs(core, cfg: dict) -> Dict[str, dict]:
 
 
 def config_path() -> str:
-    """User config path under %LOCALAPPDATA%\\LIVoiceOV\\config.json (fallback repo root)."""
+    """User config path: LIVOICE_CONFIG_PATH -> %LOCALAPPDATA%\\LIVoiceOV\\config.json -> temp -> repo root."""
+    override = _env_path_override('LIVOICE_CONFIG_PATH')
+    if override:
+        return override
+    candidates: List[str] = []
     base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
-    if base:
-        d = os.path.join(base, 'LIVoiceOV')
+    if base and base != '~' and os.path.isabs(base):
+        candidates.append(os.path.join(base, 'LIVoiceOV'))
+    tmp_base = tempfile.gettempdir()
+    if tmp_base and os.path.isabs(tmp_base):
+        candidates.append(os.path.join(tmp_base, 'LIVoiceOV'))
+    for d in candidates:
         try:
             os.makedirs(d, exist_ok=True)
             if os.access(d, os.W_OK):

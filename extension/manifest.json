@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LIVoice-Simul 实时同声传译",
-  "version": "0.1.0",
-  "description": "抓取浏览器标签页音频，连接本机/局域网 LIVoice-Simul OpenVINO 端到端同传桥接，实时输出译文字幕与配音，并支持配置 5 个模块推理设备。",
+  "version": "1.3.0",
+  "description": "抓取浏览器标签页或系统音视频，连接本机/局域网 LIVoice-Simul OpenVINO 同传桥接，支持 BGM 分离、WebCodecs 画面延后对齐、译文字幕与配音及 5 模块推理设备配置。",
   "minimum_chrome_version": "116",
   "background": {
     "service_worker": "sw.js",

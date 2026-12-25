@@ -33,14 +33,21 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app.audio_io import (  # noqa: E402
+    BGMMixerPlayer,
     WasapiLoopbackCapture,
     WavFileStreamer,
     WinMMMicCapture,
     WinMMPCMPlayer,
     has_wasapi_loopback,
     list_input_devices,
+    list_output_devices,
+    pick_default_output_device,
 )
 from runtime.device_config import (  # noqa: E402
+    APP_VERSION,
+    AUDIO_CHANNEL_LABELS,
+    AUDIO_CHANNEL_MODES,
+    BG_DELAY_OPTIONS,
     CHUNK_OPTIONS,
     CORE_TYPES,
     CUSTOM_PRESET_KEY,
@@ -127,9 +134,10 @@ class FloatingCaptionWindow:
 
 
 class LIVoiceDesktopApp:
-    def __init__(self, root: tk.Tk, *, mock: bool = False, start_bridge: bool = False, port: int = 8765):
+    def __init__(self, root: tk.Tk, *, mock: bool = False, start_bridge: bool = False, port: int = 8765,
+                 auto_load: bool = True):
         self.root = root
-        self.root.title('LIVoice-Simul 同传桌面端 — OpenVINO 异构版')
+        self.root.title(f'LIVoice-Simul 同传桌面端 v{APP_VERSION} — OpenVINO 异构版')
         self.root.geometry('980x760')
         self.root.minsize(880, 680)
 
@@ -144,7 +152,8 @@ class LIVoiceDesktopApp:
         self.engine = None
         self.session = None
         self.source_runner = None
-        self.player: Optional[WinMMPCMPlayer] = None
+        self.player = None
+        self._bg_sep = None
         self.bridge_srv = None
         self.floating: Optional[FloatingCaptionWindow] = None
         self._ui_q: 'queue.Queue[tuple]' = queue.Queue()
@@ -180,6 +189,21 @@ class LIVoiceDesktopApp:
         self.spk_var = tk.BooleanVar(value=bool(self.cfg.get('speaker_follow', True)))
 
         self.input_devs = list_input_devices()
+        self.output_devs = list_output_devices()
+        saved_out = str(self.cfg.get('output_device_name') or '').strip()
+        init_out = next((d for d in self.output_devs if d['name'] == saved_out or d.get('raw_name') == saved_out), None)
+        if init_out is None:
+            init_out = pick_default_output_device(self.output_devs)
+        self.out_dev_var = tk.StringVar(value=init_out['name'])
+        self.ch_mode_labels = [AUDIO_CHANNEL_LABELS[m] for m in AUDIO_CHANNEL_MODES]
+        self.ch_mode_code_to_label = {m: AUDIO_CHANNEL_LABELS[m] for m in AUDIO_CHANNEL_MODES}
+        self.ch_mode_label_to_code = {AUDIO_CHANNEL_LABELS[m]: m for m in AUDIO_CHANNEL_MODES}
+        self.ch_mode_var = tk.StringVar(
+            value=self.ch_mode_code_to_label.get(
+                self.cfg.get('audio_channel_mode', 'orig_left'),
+                self.ch_mode_labels[0],
+            )
+        )
         self.src_mode_var = tk.StringVar(value='mic')
         self.mic_var = tk.StringVar(value=self.input_devs[0]['name'])
         self.wav_path_var = tk.StringVar(value='')
@@ -191,6 +215,27 @@ class LIVoiceDesktopApp:
         self.float_var = tk.BooleanVar(value=False)
         self.lan_var = tk.BooleanVar(value=False)
         self.bridge_var = tk.BooleanVar(value=False)
+        self._bg_dev_labels = [
+            'CPU (ANY_CORE 推荐)',
+            'CPU (ECORE_ONLY)',
+            'iGPU (GPU.0 f32)',
+        ]
+        self._bg_dev_map = {
+            'CPU (ANY_CORE 推荐)': ('CPU', 'ANY_CORE'),
+            'CPU (ECORE_ONLY)': ('CPU', 'ECORE_ONLY'),
+            'iGPU (GPU.0 f32)': ('GPU.0', 'ANY_CORE'),
+        }
+        init_bg_dev = str(self.cfg.get('bg_device', 'CPU'))
+        init_bg_ct = str(self.cfg.get('bg_core_type', 'ANY_CORE'))
+        init_bg_lbl = next(
+            (lbl for lbl, pair in self._bg_dev_map.items() if pair == (init_bg_dev, init_bg_ct)),
+            self._bg_dev_labels[0],
+        )
+        self.bg_keep_var = tk.BooleanVar(value=bool(self.cfg.get('bg_keep', False)))
+        self.bg_dev_var = tk.StringVar(value=init_bg_lbl)
+        self.bg_delay_var = tk.StringVar(value=str(int(round(float(self.cfg.get('bg_delay_sec', 12.0))))))
+        self.bg_status_var = tk.StringVar(value='BGM: 关闭')
+        self._busy_autotune = False
 
         self.status_var = tk.StringVar(value='引擎未加载')
         self.warn_var = tk.StringVar(value='')
@@ -203,8 +248,9 @@ class LIVoiceDesktopApp:
         self.root.after(80, self._poll_ui_queue)
         self.root.protocol('WM_DELETE_WINDOW', self.on_close)
 
-        if mock:
-            self._init_engine_async(auto_start_bridge=start_bridge)
+        if auto_load or mock:
+            self.status_var.set('正在准备加载引擎…')
+            self.root.after(120, lambda: self._init_engine_async(auto_start_bridge=start_bridge))
         elif start_bridge:
             self.root.after(200, self._toggle_bridge_on)
 
@@ -240,6 +286,8 @@ class LIVoiceDesktopApp:
         preset_cb.bind('<<ComboboxSelected>>', self._on_preset_selected)
 
         ttk.Checkbutton(top, text='Mock 演示模式 (免模型权重)', variable=self.mock_var).pack(side='left', padx=6)
+        self.autotune_btn = ttk.Button(top, text='自动测速推荐', command=self._run_auto_tune_async)
+        self.autotune_btn.pack(side='left', padx=4)
         self.load_btn = ttk.Button(top, text='加载 / 重载引擎', command=self._init_engine_async)
         self.load_btn.pack(side='left', padx=8)
         ttk.Label(top, textvariable=self.status_var, foreground='#0369A1', font=('Microsoft YaHei UI', 9, 'bold')).pack(side='right', padx=6)
@@ -281,6 +329,7 @@ class LIVoiceDesktopApp:
         ttk.Entry(opts_f, textvariable=self.torch_thr_var, width=4).pack(side='left', padx=(4, 12))
         ttk.Label(opts_f, text='GPU Keepalive (ms):').pack(side='left')
         ttk.Entry(opts_f, textvariable=self.ka_var, width=6).pack(side='left', padx=(4, 12))
+        ttk.Button(opts_f, text='? 参数说明', command=self._show_param_help).pack(side='left', padx=4)
         ttk.Button(opts_f, text='保存设备配置', command=self._save_current_config).pack(side='right', padx=4)
 
         self.warn_lbl = ttk.Label(dev_box, textvariable=self.warn_var, foreground='#B45309', wraplength=920)
@@ -323,12 +372,48 @@ class LIVoiceDesktopApp:
         self.stop_btn = ttk.Button(ctrl_row, text='停止', command=lambda: self._stop_session(drain=False), state='disabled')
         self.stop_btn.pack(side='right', padx=4)
 
+        out_row = ttk.Frame(io_box)
+        out_row.pack(fill='x', pady=(4, 2))
+        ttk.Label(out_row, text='配音输出设备 (防回声优先选耳机):').pack(side='left')
+        self.out_dev_cb = ttk.Combobox(
+            out_row,
+            textvariable=self.out_dev_var,
+            values=[d['name'] for d in self.output_devs],
+            state='readonly',
+            width=40,
+        )
+        self.out_dev_cb.pack(side='left', padx=(4, 6))
+        ttk.Button(out_row, text='刷新输出', command=self._refresh_output_devices).pack(side='left', padx=2)
+        ttk.Label(out_row, text='声道分配:').pack(side='left', padx=(10, 2))
+        self.ch_mode_cb = ttk.Combobox(
+            out_row,
+            textvariable=self.ch_mode_var,
+            values=self.ch_mode_labels,
+            state='readonly',
+            width=20,
+        )
+        self.ch_mode_cb.pack(side='left', padx=2)
+        self.ch_mode_cb.bind('<<ComboboxSelected>>', self._on_channel_mode_change)
+
         br_row = ttk.Frame(io_box)
         br_row.pack(fill='x', pady=(6, 0))
         ttk.Checkbutton(br_row, text=f'启用浏览器插件 WS 桥接 (端口 {self.port})',
                         variable=self.bridge_var, command=self._on_bridge_toggle).pack(side='left')
         ttk.Checkbutton(br_row, text='允许局域网访问', variable=self.lan_var).pack(side='left', padx=10)
         ttk.Label(br_row, textvariable=self.bridge_status_var, foreground='#047857').pack(side='right', padx=6)
+
+        bg_row = ttk.Frame(io_box)
+        bg_row.pack(fill='x', pady=(6, 0))
+        ttk.Checkbutton(bg_row, text='保留背景音 (BGM/人声分离，支持系统声音/文件)',
+                        variable=self.bg_keep_var).pack(side='left')
+        ttk.Label(bg_row, text='BGM 设备:').pack(side='left', padx=(12, 2))
+        ttk.Combobox(bg_row, textvariable=self.bg_dev_var, values=self._bg_dev_labels,
+                     state='readonly', width=20).pack(side='left', padx=2)
+        ttk.Label(bg_row, text='延迟 D(s):').pack(side='left', padx=(10, 2))
+        ttk.Combobox(bg_row, textvariable=self.bg_delay_var,
+                     values=[str(x) for x in BG_DELAY_OPTIONS],
+                     state='readonly', width=5).pack(side='left', padx=2)
+        ttk.Label(bg_row, textvariable=self.bg_status_var, foreground='#475569').pack(side='right', padx=6)
 
         # Row 4: Live captions & telemetry
         cap_box = ttk.LabelFrame(self.root, text='实时同传译文字幕', padding=8)
@@ -363,6 +448,18 @@ class LIVoiceDesktopApp:
         val = self.dir_var.get()
         return self.dir_label_to_code.get(val, val.split(' ', 1)[0])
 
+    def _selected_channel_mode(self) -> str:
+        val = self.ch_mode_var.get()
+        return self.ch_mode_label_to_code.get(val, 'orig_left')
+
+    @staticmethod
+    def _channel_routing(mode: str):
+        if mode == 'orig_left':
+            return 'right', 'left'
+        if mode == 'dub_left':
+            return 'left', 'right'
+        return 'both', 'mix'
+
     # ------------------------------------------------------------------ Config helpers
     def collect_config(self) -> dict:
         cfg = dict(self.cfg)
@@ -390,7 +487,68 @@ class LIVoiceDesktopApp:
             cfg['torch_threads'] = int(self.torch_thr_var.get())
         except ValueError:
             pass
+        cfg['output_device_name'] = self.out_dev_var.get().strip()
+        cfg['audio_channel_mode'] = self._selected_channel_mode()
+        bg_dev, bg_ct = self._bg_dev_map.get(self.bg_dev_var.get(), ('CPU', 'ANY_CORE'))
+        cfg['bg_keep'] = bool(self.bg_keep_var.get())
+        cfg['bg_device'] = bg_dev
+        cfg['bg_core_type'] = bg_ct
+        try:
+            cfg['bg_delay_sec'] = float(self.bg_delay_var.get())
+        except ValueError:
+            cfg['bg_delay_sec'] = 12.0
         return cfg
+
+    def _selected_output_device(self) -> dict:
+        sel = self.out_dev_var.get()
+        return next((d for d in self.output_devs if d['name'] == sel), {'id': -1, 'name': sel, 'is_headphone': False})
+
+    def _refresh_output_devices(self):
+        self.output_devs = list_output_devices()
+        names = [d['name'] for d in self.output_devs]
+        self.out_dev_cb.configure(values=names)
+        cur = self.out_dev_var.get()
+        if cur not in names:
+            best = pick_default_output_device(self.output_devs)
+            self.out_dev_var.set(best['name'])
+        self._refresh_warnings()
+
+    def _show_param_help(self):
+        text = (
+            '关键性能参数说明：\n\n'
+            '• Torch 线程（默认 2）：控制主机端 PyTorch 轻算子（采样、embedding、STFT/F0）的 CPU 线程数。'
+            '设为 2 可避免与 OpenVINO Encoder / HiFT 抢占 CPU 核心导致语音卡顿。\n\n'
+            '• GPU Keepalive (ms)（默认 25）：在 iGPU 空闲间隙每隔 25 ms 发送一次极轻异步心跳（~0.8 ms），'
+            '防止 Intel 集显降频进入低功耗 C-state，降低下一次 Talker/Flow 首步唤醒抖动。设为 0 可关闭。\n\n'
+            '• GPU 高优先级（默认开启）：向 OpenVINO GPU 插件设置 GPU_HOST_TASK_PRIORITY=HIGH，'
+            '降低前台 Electron / 桌面合成窗口对 Talker/Flow 推理队列的抢占延迟。\n\n'
+            '• 异步 HiFT（默认开启）：把 HiFT 声码器放到独立后台线程（CPU P-Core），与下一块 Thinker/Talker/Flow '
+            '流水重叠执行，提升实时吞吐并减少卡顿。\n\n'
+            '• 全设备编译缓存（默认开启）：NPU / GPU.0 / CPU 均缓存到 %LOCALAPPDATA%\\LIVoiceOV\\ 对应目录，'
+            '二次启动无需重新冷编译，大幅缩短加载时间。'
+        )
+        messagebox.showinfo('参数说明', text)
+
+    def _run_auto_tune_async(self):
+        if self._busy_autotune or self._busy_loading:
+            return
+        if self._running or self._stopping:
+            messagebox.showinfo('提示', '请先停止当前同传会话，再运行自动测速推荐。')
+            return
+        self._busy_autotune = True
+        self.autotune_btn.configure(state='disabled')
+        self.status_var.set('正在快速测速各推理设备 (约 5–10 秒)…')
+
+        def worker():
+            try:
+                from runtime.auto_tune import run_auto_tune
+                res = run_auto_tune(base_dir=ROOT)
+                self._ui_q.put(('autotune_done', res))
+            except Exception as exc:                        # noqa: BLE001
+                log_path = _write_gui_log(f'自动测速推荐失败:\n{traceback.format_exc()}')
+                self._ui_q.put(('autotune_error', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}'))
+
+        threading.Thread(target=worker, name='liv-autotune', daemon=True).start()
 
     def _apply_cfg_to_vars(self, cfg: dict):
         self._suppress_trace = True
@@ -409,6 +567,13 @@ class LIVoiceDesktopApp:
             self.torch_thr_var.set(str(int(cfg.get('torch_threads', 2))))
             dcode = cfg.get('direction', 'en2zh')
             self.dir_var.set(self.dir_code_to_label.get(dcode, self.dir_labels[0]))
+            ch_code = cfg.get('audio_channel_mode', 'orig_left')
+            self.ch_mode_var.set(self.ch_mode_code_to_label.get(ch_code, self.ch_mode_labels[0]))
+            self.bg_keep_var.set(bool(cfg.get('bg_keep', False)))
+            bg_pair = (str(cfg.get('bg_device', 'CPU')), str(cfg.get('bg_core_type', 'ANY_CORE')))
+            bg_lbl = next((l for l, p in self._bg_dev_map.items() if p == bg_pair), self._bg_dev_labels[0])
+            self.bg_dev_var.set(bg_lbl)
+            self.bg_delay_var.set(str(int(round(float(cfg.get('bg_delay_sec', 12.0))))))
         finally:
             self._suppress_trace = False
         self._refresh_warnings()
@@ -416,7 +581,8 @@ class LIVoiceDesktopApp:
     def _bind_config_traces(self):
         for v in (*self.stage_vars.values(), self.enc_core_var, self.hift_core_var,
                   self.hift_async_var, self.turbo_var, self.gpu_hi_var, self.chunk_var,
-                  self.src_mode_var, self.play_audio_var):
+                  self.src_mode_var, self.play_audio_var, self.out_dev_var, self.ch_mode_var,
+                  self.bg_keep_var, self.bg_dev_var, self.bg_delay_var):
             v.trace_add('write', lambda *_: (None if self._suppress_trace else self._refresh_warnings()))
 
     def _on_preset_selected(self, _ev=None):
@@ -441,10 +607,23 @@ class LIVoiceDesktopApp:
                 self.preset_var.set(want_label)
             finally:
                 self._suppress_trace = False
-        if self.src_mode_var.get() == 'system' and self.play_audio_var.get():
+        out_dev = self._selected_output_device()
+        src_mode = self.src_mode_var.get()
+        ch_mode = self._selected_channel_mode()
+        if src_mode == 'system' and self.play_audio_var.get():
+            if ch_mode == 'mix':
+                warns = list(warns) + [
+                    '系统声音内录 + 双耳混合会产生 WASAPI 数字自回环导致重复/乱语，建议将声道分配切换为「左原音 / 右配音 (推荐)」'
+                ]
+        elif src_mode == 'mic' and self.play_audio_var.get() and not out_dev.get('is_headphone'):
             warns = list(warns) + [
-                '系统声音内录与扬声器播放同时开启在单声卡上可能产生回声循环，建议取消「扬声器播放」仅看字幕或使用独立输出设备'
+                '当前配音输出为非耳机设备，与麦克风同时开启可能产生回声循环，建议切换为耳机输出或取消勾选「扬声器播放」'
             ]
+        if self.bg_keep_var.get():
+            if src_mode == 'mic':
+                warns = list(warns) + ['保留背景音仅适用于「系统声音」和「音频文件」输入源，麦克风模式下将自动跳过分离']
+            elif src_mode == 'system' and self.play_audio_var.get() and not out_dev.get('is_headphone'):
+                warns = list(warns) + ['系统声音 + 保留背景音建议使用耳机输出，避免扬声器播放被回环再次采集']
         if warns:
             self.warn_var.set('⚠ ' + '；'.join(warns))
             self.warn_lbl.configure(foreground='#B45309')
@@ -471,6 +650,7 @@ class LIVoiceDesktopApp:
             return
         self._busy_loading = True
         self.load_btn.configure(state='disabled')
+        self.start_btn.configure(state='disabled')
         self.status_var.set('正在加载/编译…')
         raw = self.collect_config()
         use_mock = bool(self.mock_var.get())
@@ -481,14 +661,22 @@ class LIVoiceDesktopApp:
                 if use_mock:
                     from runtime.patch import MockLiveEngine
                     eng = MockLiveEngine(cfg=resolved, on_log=lambda m: self._ui_q.put(('log', m)))
+                    self.engine = eng
+                    if auto_start_bridge:
+                        self._ui_q.put(('start_bridge_now', eng))
                     eng.load()
                 else:
                     from runtime.patch import OVLiveEngine
                     if self.engine is not None and not self.engine.status_dict().get('mock'):
                         eng = self.engine
+                        if auto_start_bridge:
+                            self._ui_q.put(('start_bridge_now', eng))
                         eng.load(resolved)
                     else:
                         eng = OVLiveEngine(cfg=resolved, on_log=lambda m: self._ui_q.put(('log', m)))
+                        self.engine = eng
+                        if auto_start_bridge:
+                            self._ui_q.put(('start_bridge_now', eng))
                         eng.load()
                 save_config(eng.status_dict()['config'])
                 self._ui_q.put(('engine_ready', eng, auto_start_bridge))
@@ -523,36 +711,115 @@ class LIVoiceDesktopApp:
         out_wav = None
         if self.save_wav_var.get():
             out_wav = os.path.join(ROOT, f'liv_out_{time.strftime("%Y%m%d_%H%M%S")}.wav')
-        self.player = WinMMPCMPlayer(
-            sample_rate=24000,
-            volume=float(self.volume_var.get()),
-            muted=not self.play_audio_var.get(),
-            wav_path=out_wav,
-        )
-        self.player.start()
+        out_dev = self._selected_output_device()
+        ch_mode = self._selected_channel_mode()
+        player_ch, cap_ch = self._channel_routing(ch_mode)
+        use_bg = bool(self.bg_keep_var.get()) and mode in ('system', 'file')
+        bg_dev, bg_ct = self._bg_dev_map.get(self.bg_dev_var.get(), ('CPU', 'ANY_CORE'))
+        try:
+            bg_delay = max(6.0, min(20.0, float(self.bg_delay_var.get())))
+        except ValueError:
+            bg_delay = 12.0
+        bg_threads = int(self.cfg.get('bg_threads', 0) or 0)
+
+        if use_bg:
+            from runtime.bg_separator import StreamingSeparator
+            mixer = BGMMixerPlayer(
+                delay_sec=bg_delay,
+                bg_duck_db=float(self.cfg.get('bg_duck_db', -4.0)),
+                use_orig_fallback=(mode == 'file'),
+                volume=float(self.volume_var.get()),
+                muted=not self.play_audio_var.get(),
+                wav_path=out_wav,
+                device_id=int(out_dev.get('id', -1)),
+            )
+            self.player = mixer
+            self.player.start()
+
+            def _on_bg_block(t_s: float, pcm_bytes: bytes, _n_frames: int):
+                pl = self.player
+                if isinstance(pl, BGMMixerPlayer):
+                    arr = np.frombuffer(pcm_bytes, dtype='<i2').astype(np.float32).reshape(-1, 2) / 32768.0
+                    pl.push_bgm_48k(t_s, arr)
+
+            self._bg_sep = StreamingSeparator(
+                _on_bg_block,
+                device=bg_dev,
+                core_type=bg_ct,
+                threads=bg_threads,
+                core=getattr(self.engine, 'core', None),
+                base_dir=ROOT,
+                mock=bool(self.engine.status_dict().get('mock')),
+            ).start()
+            self.bg_status_var.set('BGM: 启动中…')
+        else:
+            self.player = WinMMPCMPlayer(
+                sample_rate=24000,
+                volume=float(self.volume_var.get()),
+                muted=not self.play_audio_var.get(),
+                wav_path=out_wav,
+                device_id=int(out_dev.get('id', -1)),
+                prebuffer_ms=250 if mode == 'mic' else 450,
+                channel_mode=player_ch,
+                catchup=(mode != 'file' or bool(self.realtime_var.get())),
+            )
+            self.player.start()
+            self.bg_status_var.set('BGM: 关闭')
+
+        def _on_pcm_stamped(pcm: np.ndarray, meta: dict):
+            pl = self.player
+            if isinstance(pl, BGMMixerPlayer):
+                pl.push_dub_24k(
+                    pcm,
+                    float(meta.get('t_start', 0.0)),
+                    write_id=int(meta.get('write_id', 0)),
+                    sub_idx=int(meta.get('sub_idx', 0)),
+                )
+            elif pl is not None:
+                pl.write(pcm)
+
         try:
             self.session = self.engine.create_session(
                 direction=self._selected_direction(),
                 on_text=lambda d: self._ui_q.put(('text', d)),
-                on_pcm=lambda pcm: self._on_session_pcm(pcm),
+                on_pcm=None if use_bg else (lambda pcm: self._on_session_pcm(pcm)),
+                on_pcm_stamped=_on_pcm_stamped if use_bg else None,
                 on_metrics=lambda m: self._ui_q.put(('metrics', m)),
             )
         except Exception as exc:                            # noqa: BLE001
             log_path = _write_gui_log(f'创建会话失败:\n{traceback.format_exc()}')
+            if self._bg_sep is not None:
+                self._bg_sep.stop()
+                self._bg_sep.join(timeout=3.0)
+                self._bg_sep = None
             self.player.stop(drain=False)
             self.player = None
             messagebox.showerror('启动失败', f'{type(exc).__name__}: {exc}\n\n详细日志：{log_path}')
             return
+
+        def _bg_feed(idx: int, pcm_bytes: bytes, sr: int, ch: int):
+            sep = self._bg_sep
+            if sep is not None:
+                sep.push(idx, pcm_bytes, channels=ch, rate=sr)
+            if mode == 'file' and isinstance(self.player, BGMMixerPlayer):
+                arr = np.frombuffer(pcm_bytes, dtype='<i2').astype(np.float32).reshape(-1, 2) / 32768.0
+                self.player.push_orig_48k(idx, arr)
+
         if mode == 'mic':
             sel = self.mic_var.get()
             dev_id = next((d['id'] for d in self.input_devs if d['name'] == sel), -1)
             self.source_runner = WinMMMicCapture(self._push_audio, device_id=dev_id)
         elif mode == 'system':
-            if self.play_audio_var.get():
-                self._log_caption('[提示：已开启系统声音内录 + 扬声器播放，如出现回声请取消勾选「扬声器播放」]\n')
+            if not use_bg and self.play_audio_var.get():
+                if ch_mode == 'mix':
+                    self._log_caption('[警告：双耳混合模式 + 系统声音内录可能产生数字自回环，建议切换为「左原音 / 右配音」]\n')
+                else:
+                    self._log_caption(f'[已启用左右声道隔离：{AUDIO_CHANNEL_LABELS.get(ch_mode, ch_mode)}（采集 {cap_ch} / 播报 {player_ch}）]\n')
             self.source_runner = WasapiLoopbackCapture(
                 self._push_audio,
                 on_error=lambda exc: self._ui_q.put(('session_error', f'WASAPI 内录异常: {exc}')),
+                capture_channel='mix' if use_bg else cap_ch,
+                bg_callback=_bg_feed if use_bg else None,
             )
         else:
             self.source_runner = WavFileStreamer(
@@ -560,9 +827,10 @@ class LIVoiceDesktopApp:
                 self._push_audio,
                 on_done=lambda: self._ui_q.put(('source_done', None)),
                 realtime=bool(self.realtime_var.get()),
+                bg_callback=_bg_feed if use_bg else None,
             )
         self._running = True
-        self._audio_in_q = queue.Queue(maxsize=256)
+        self._audio_in_q = queue.Queue(maxsize=30 if mode in ('mic', 'system') else 256)
         self._infer_thread = threading.Thread(
             target=self._infer_loop,
             args=(self.session, self._audio_in_q),
@@ -675,6 +943,7 @@ class LIVoiceDesktopApp:
         in_q, self._audio_in_q = self._audio_in_q, None
         inf_t, self._infer_thread = self._infer_thread, None
         sess, self.session = self.session, None
+        sep_obj, self._bg_sep = self._bg_sep, None
         pl, self.player = self.player, None
         self._draining_player = pl if drain else None
 
@@ -687,6 +956,15 @@ class LIVoiceDesktopApp:
                         pass
                 if sr is not None:
                     sr.stop()
+                if sep_obj is not None:
+                    try:
+                        if drain:
+                            sep_obj.flush()
+                            sep_obj.join(timeout=15.0)
+                        sep_obj.stop()
+                        sep_obj.join(timeout=5.0)
+                    except Exception:                       # noqa: BLE001
+                        pass
                 if in_q is not None:
                     if not drain:
                         while True:
@@ -779,6 +1057,13 @@ class LIVoiceDesktopApp:
         if self.player is not None:
             self.player.set_volume(float(self.volume_var.get()))
 
+    def _on_channel_mode_change(self, _ev=None):
+        mode = self._selected_channel_mode()
+        player_ch, _cap_ch = self._channel_routing(mode)
+        if self.player is not None:
+            self.player.set_channel_mode(player_ch)
+        self._refresh_warnings()
+
     def _on_float_toggle(self):
         if self.float_var.get():
             if self.floating is None:
@@ -822,12 +1107,15 @@ class LIVoiceDesktopApp:
                     cm = m.get('chunk_ms', 2560)
                     mem = m.get('avail_mem_mb')
                     mem_s = f'{mem:.0f} MB' if mem is not None else '—'
+                    buf_s = ''
+                    if self.player is not None:
+                        buf_s = f'  |  缓冲: {self.player.buffered_ms / 1000.0:.1f}s ({self.player.playback_rate:.2f}x)'
                     self.telemetry_var.set(
                         f'Enc: {m.get("encoder_ms", 0):.0f}ms  |  '
                         f'Thinker: {m.get("thinker_ms", 0):.0f}ms  |  '
                         f'Speech: {m.get("write_ms", 0):.0f}ms  |  '
                         f'HiFT: {m.get("hift_ms", 0):.0f}ms  |  '
-                        f'Chunk: {cm}ms  |  可用内存: {mem_s}'
+                        f'Chunk: {cm}ms  |  可用内存: {mem_s}{buf_s}'
                     )
                 elif kind == 'source_done':
                     self._stop_session(drain=True)
@@ -836,23 +1124,30 @@ class LIVoiceDesktopApp:
                     self._stop_thread = None
                     self.start_btn.configure(state='normal')
                     self.stop_btn.configure(state='disabled')
+                    self.bg_status_var.set('BGM: 关闭')
                     if self.engine is not None and self.engine.status_dict().get('loaded'):
                         tag = 'Mock 就绪' if self.engine.status_dict().get('mock') else 'OV 就绪'
                         self.status_var.set(f'{tag} ({self.engine.status_dict()["config"]["chunk_ms"]}ms)')
+                elif kind == 'start_bridge_now':
+                    self.engine = payload[0]
+                    if self.bridge_srv is None:
+                        self._toggle_bridge_on()
                 elif kind == 'engine_ready':
                     eng, auto_br = payload
                     self.engine = eng
                     self._busy_loading = False
                     self.load_btn.configure(state='normal')
+                    self.start_btn.configure(state='normal')
                     st = eng.status_dict()
                     tag = 'Mock 就绪' if st.get('mock') else 'OV 就绪'
                     self.status_var.set(f'{tag} ({st["config"]["chunk_ms"]}ms)')
                     self._apply_cfg_to_vars(st['config'])
-                    if auto_br:
+                    if auto_br and self.bridge_srv is None:
                         self._toggle_bridge_on()
                 elif kind == 'engine_error':
                     self._busy_loading = False
                     self.load_btn.configure(state='normal')
+                    self.start_btn.configure(state='normal')
                     self.status_var.set('加载失败')
                     self._log_caption(f'\n[引擎加载失败] {payload[0]}\n')
                     messagebox.showerror('引擎加载失败', payload[0])
@@ -861,8 +1156,50 @@ class LIVoiceDesktopApp:
                     self.status_var.set('推理异常')
                     self._log_caption(f'\n[推理异常] {payload[0]}\n')
                     messagebox.showerror('同传推理异常', payload[0])
+                elif kind == 'autotune_done':
+                    self._busy_autotune = False
+                    self.autotune_btn.configure(state='normal')
+                    res = payload[0]
+                    self.status_var.set(f'测速完成 ({res["elapsed_s"]}s)')
+                    lines = [f'设备测速完成（耗时 {res["elapsed_s"]}s）：']
+                    for dev, ops in (res.get('devices_bench') or {}).items():
+                        parts = [
+                            f'{k}={v["median_ms"]:.2f}ms' if v.get('ok') else f'{k}=FAIL'
+                            for k, v in ops.items()
+                        ]
+                        lines.append(f'  {dev}: ' + ', '.join(parts))
+                    lines.append('')
+                    lines.append(res['summary_text'])
+                    lines.append('\n是否立即应用并保存该推荐配置？')
+                    if messagebox.askyesno('自动测速推荐结果', '\n'.join(lines)):
+                        rec_cfg = res['recommended_config']
+                        rec_cfg['output_device_name'] = self.out_dev_var.get().strip()
+                        self.cfg = rec_cfg
+                        save_config(rec_cfg)
+                        self._apply_cfg_to_vars(rec_cfg)
+                        self._log_caption(f'\n[已应用自动测速推荐配置]\n{res["summary_text"]}\n')
+                        if self.engine is not None and self.engine.status_dict().get('loaded'):
+                            self._init_engine_async()
+                elif kind == 'autotune_error':
+                    self._busy_autotune = False
+                    self.autotune_btn.configure(state='normal')
+                    self.status_var.set('测速失败')
+                    messagebox.showerror('自动测速推荐失败', payload[0])
         except queue.Empty:
             pass
+        if self._busy_loading and self.engine is not None:
+            msg = self.engine.status_dict().get('load_message')
+            if msg:
+                self.status_var.set(msg)
+        if self._bg_sep is not None:
+            bst = self._bg_sep.status()
+            if bst['state'] == 'ok':
+                rtf_s = f' rtf={bst["rtf"]:.2f}' if bst.get('rtf') is not None else ''
+                self.bg_status_var.set(f'BGM: 分离中 ({bst.get("device")}{rtf_s})')
+            elif bst['state'] == 'starting':
+                self.bg_status_var.set('BGM: 启动中…')
+            elif bst['state'] == 'unavailable':
+                self.bg_status_var.set(f'BGM: 不可用 ({bst.get("reason", "")})')
         self.root.after(80, self._poll_ui_queue)
 
     def on_close(self):
@@ -877,11 +1214,17 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description='LIVoice-Simul 桌面端 GUI')
     ap.add_argument('--mock', action='store_true', help='无权重演示模式')
     ap.add_argument('--bridge', action='store_true', help='启动后自动开启浏览器插件 WS 桥接')
+    ap.add_argument('--no-autoload', dest='no_autoload', action='store_true', help='启动时不自动加载模型（等待手动点击加载）')
     ap.add_argument('--port', type=int, default=8765)
+    ap.add_argument('--check', action='store_true', help='运行环境与模型资产自检后退出')
     a = ap.parse_args(argv)
 
+    if a.check:
+        from tools.diagnose import main as diag_main
+        return int(diag_main([]))
+
     root = tk.Tk()
-    LIVoiceDesktopApp(root, mock=a.mock, start_bridge=a.bridge, port=a.port)
+    LIVoiceDesktopApp(root, mock=a.mock, start_bridge=a.bridge, port=a.port, auto_load=(not a.no_autoload))
     root.mainloop()
     return 0
 

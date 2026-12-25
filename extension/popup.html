@@ -10,6 +10,7 @@
     <div class="title-row">
       <span id="dot" class="dot"></span>
       <h1>LIVoice-Simul 实时同传</h1>
+      <span id="extVersion" style="font-size:11px;color:#64748b;margin-left:2px;">v1.3.0</span>
       <span id="statusText" class="badge">未连接</span>
     </div>
   </header>
@@ -18,6 +19,15 @@
     <label class="field">
       <span>桥接服务</span>
       <input id="bridgeUrl" type="text" value="http://127.0.0.1:8765" />
+    </label>
+    <label class="field">
+      <span>输入源（远端测试可选麦克风/音频文件/系统声音）</span>
+      <select id="inputSource">
+        <option value="tab">当前标签页声音</option>
+        <option value="system">系统声音 (共享音频)</option>
+        <option value="mic">麦克风</option>
+        <option value="file">本地音频文件</option>
+      </select>
     </label>
     <div class="row2">
       <label class="field">
@@ -44,6 +54,14 @@
       </label>
     </div>
     <label class="field">
+      <span>声道分配（防回声推荐分声道）</span>
+      <select id="channelMode">
+        <option value="orig_left">左原音 / 右配音 (推荐)</option>
+        <option value="dub_left">左配音 / 右原音</option>
+        <option value="mix">双耳混合</option>
+      </select>
+    </label>
+    <label class="field">
       <span>原声压低：<b id="duckVal">-15 dB</b></span>
       <input id="duckDb" type="range" min="-40" max="0" step="1" value="-15" />
     </label>
@@ -52,9 +70,44 @@
       <input id="dubVolume" type="range" min="0" max="1.5" step="0.05" value="1.0" />
     </label>
     <label class="check-row">
+      <input id="bgKeep" type="checkbox" />
+      <span>保留背景音 BGM (延迟对齐，适合视频/直播)</span>
+    </label>
+    <label class="check-row" id="videoDelayRow">
+      <input id="videoDelay" type="checkbox" />
+      <span>画面延后对齐 (打开独立延迟播放器，音画同步)</span>
+    </label>
+    <div id="bgOptsRow" class="row2" style="display:none;align-items:center;">
+      <label class="field">
+        <span>延迟 D</span>
+        <select id="bgDelaySec">
+          <option value="8">8 s</option>
+          <option value="10">10 s</option>
+          <option value="12" selected>12 s (推荐)</option>
+          <option value="15">15 s</option>
+        </select>
+      </label>
+      <label class="field" id="bgDeviceField">
+        <span>BGM 设备</span>
+        <select id="bgDeviceSel">
+          <option value="CPU|ANY_CORE">CPU (推荐)</option>
+          <option value="CPU|ECORE_ONLY">CPU E-Core</option>
+          <option value="GPU.0|ANY_CORE">iGPU (GPU.0 f32)</option>
+        </select>
+      </label>
+    </div>
+    <div id="bgStatusBadge" style="display:none;font-size:11px;color:#475569;margin-bottom:4px;">BGM: 待命</div>
+    <label class="check-row">
       <input id="subtitleEnabled" type="checkbox" checked />
       <span>在视频页面显示悬浮译文字幕</span>
     </label>
+    <div class="engine-box">
+      <div class="engine-row">
+        <span id="engineStatusMsg" class="engine-msg">正在连接桥接服务…</span>
+        <button id="preloadBtn" class="tiny" style="display:none;">加载模型</button>
+      </div>
+      <div id="moduleStatus" class="mod-status"></div>
+    </div>
     <div class="btn-row">
       <button id="startBtn" class="primary">开始同传</button>
       <button id="stopBtn" disabled>停止</button>
@@ -69,7 +122,10 @@
           <span>硬件预设</span>
           <select id="presetSelect"></select>
         </label>
-        <button id="refreshDevBtn" class="small">刷新设备</button>
+        <div style="display:flex;gap:4px;align-items:flex-end;">
+          <button id="refreshDevBtn" class="small">刷新设备</button>
+          <button id="autoTuneBtn" class="small">自动测速推荐</button>
+        </div>
       </div>
       <div class="stage-grid">
         <label>Encoder <select id="dev_encoder"></select></label>

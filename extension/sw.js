@@ -7,10 +7,13 @@ const OFFSCREEN_URL = 'offscreen.html';
 const state = {
   running: false,
   tabId: null,
+  playerTabId: null,
   statusText: '未连接',
   caption: '',
   subtitleEnabled: true,
   metrics: null,
+  playStats: null,
+  bgStatus: null,
   activeDevices: null,
   lastError: '',
 };
@@ -71,6 +74,7 @@ async function handleStart(opts) {
   state.tabId = tab.id;
   state.caption = '';
   state.lastError = '';
+  state.playStats = null;
   state.subtitleEnabled = opts.subtitleEnabled !== false;
   state.statusText = '正在建立音频流…';
   broadcastState();
@@ -91,6 +95,12 @@ async function handleStart(opts) {
     chunkMs: opts.chunkMs || 2560,
     duckDb: opts.duckDb ?? -15,
     dubVolume: opts.dubVolume ?? 1.0,
+    channelMode: opts.channelMode || 'orig_left',
+    bgKeep: Boolean(opts.bgKeep),
+    bgDelaySec: Number(opts.bgDelaySec || 12),
+    bgDevice: opts.bgDevice || 'CPU',
+    bgCoreType: opts.bgCoreType || 'ANY_CORE',
+    bgDuckDb: Number(opts.bgDuckDb ?? -4),
     devices: opts.devices || null,
   });
   if (!res || !res.ok) {
@@ -103,8 +113,13 @@ async function handleStart(opts) {
 
 async function handleStop() {
   state.running = false;
+  state.playStats = null;
+  state.playerTabId = null;
   state.statusText = '已停止';
   pushOverlay('', false);
+  try {
+    await chrome.runtime.sendMessage({ target: 'player', action: 'stop' });
+  } catch (_e) {}
   try {
     await chrome.runtime.sendMessage({ target: 'offscreen', action: 'stop' });
   } catch (_e) {}
@@ -114,7 +129,7 @@ async function handleStop() {
   broadcastState();
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return false;
 
   if (msg.target === 'sw') {
@@ -129,10 +144,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       broadcastState();
     } else if (msg.event === 'ready') {
       state.activeDevices = msg.active_devices || null;
+      if (msg.bg_status) state.bgStatus = msg.bg_status;
       state.statusText = msg.mock ? '同传中 (Mock)' : '同传中 (OV)';
+      broadcastState();
+    } else if (msg.event === 'bg_status') {
+      state.bgStatus = msg;
       broadcastState();
     } else if (msg.event === 'metrics') {
       state.metrics = msg;
+      if (msg.bg) state.bgStatus = msg.bg;
+      broadcastState();
+    } else if (msg.event === 'play_stats') {
+      state.playStats = msg;
       broadcastState();
     } else if (msg.event === 'error') {
       state.lastError = msg.message || '未知错误';
@@ -142,6 +165,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       state.running = false;
       state.statusText = '连接已断开';
       pushOverlay('', false);
+      broadcastState();
+    } else if (msg.event === 'source_running') {
+      state.running = true;
+      state.playerTabId = (sender && sender.tab && msg.mode === 'video_player') ? sender.tab.id : null;
+      state.caption = '';
+      state.lastError = '';
+      state.playStats = null;
+      state.statusText = `同传中 (${msg.mode || 'ext'})`;
+      broadcastState();
+    } else if (msg.event === 'source_stopped') {
+      state.running = false;
+      state.playerTabId = null;
+      state.playStats = null;
+      state.statusText = '已停止';
       broadcastState();
     }
     return false;
@@ -169,16 +206,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.action === 'set_duck') {
     chrome.runtime.sendMessage({ target: 'offscreen', action: 'set_duck', duckDb: msg.duckDb }).catch(() => {});
+    chrome.runtime.sendMessage({ target: 'player', action: 'set_duck', duckDb: msg.duckDb }).catch(() => {});
     sendResponse({ ok: true });
     return false;
   }
   if (msg.action === 'set_volume') {
     chrome.runtime.sendMessage({ target: 'offscreen', action: 'set_volume', dubVolume: msg.dubVolume }).catch(() => {});
+    chrome.runtime.sendMessage({ target: 'player', action: 'set_volume', dubVolume: msg.dubVolume }).catch(() => {});
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.action === 'set_channel_mode') {
+    chrome.runtime.sendMessage({ target: 'offscreen', action: 'set_channel_mode', channelMode: msg.channelMode }).catch(() => {});
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.action === 'set_bg_keep') {
+    chrome.runtime.sendMessage({ target: 'offscreen', action: 'set_bg_keep', bgKeep: Boolean(msg.bgKeep) }).catch(() => {});
+    chrome.runtime.sendMessage({ target: 'player', action: 'set_bg_keep', bgKeep: Boolean(msg.bgKeep) }).catch(() => {});
     sendResponse({ ok: true });
     return false;
   }
   if (msg.action === 'set_subtitle') {
     state.subtitleEnabled = Boolean(msg.enabled);
+    chrome.runtime.sendMessage({ target: 'player', action: 'set_subtitle', enabled: state.subtitleEnabled }).catch(() => {});
     if (state.tabId && state.subtitleEnabled) {
       injectOverlay(state.tabId).then(() => pushOverlay(state.caption.slice(-140), state.running));
     } else {

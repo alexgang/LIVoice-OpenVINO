@@ -32,6 +32,7 @@ class LivCaptureProcessor extends AudioWorkletProcessor {
     this.ratio = this.inRate / this.targetRate;
     this.fir = this.ratio > 1.01 ? buildFir(this.inRate, this.targetRate) : null;
     this.frameSamples = Math.max(160, Math.round(this.targetRate * ((opt.frameMs || 40) / 1000)));
+    this.captureChannel = ['left', 'right', 'mix'].includes(opt.captureChannel) ? opt.captureChannel : 'mix';
     this.hist = new Float32Array(HB);
     this.histWrite = 0;
     this.phase = 0;
@@ -39,7 +40,12 @@ class LivCaptureProcessor extends AudioWorkletProcessor {
     this.outLen = 0;
     this.active = true;
     this.port.onmessage = (ev) => {
-      if (ev.data && ev.data.cmd === 'stop') this.active = false;
+      if (!ev.data) return;
+      if (ev.data.cmd === 'stop') {
+        this.active = false;
+      } else if (ev.data.cmd === 'channel' && ['left', 'right', 'mix'].includes(ev.data.channel)) {
+        this.captureChannel = ev.data.channel;
+      }
     };
   }
 
@@ -60,7 +66,14 @@ class LivCaptureProcessor extends AudioWorkletProcessor {
     const ch0 = input[0];
     const ch1 = input.length > 1 ? input[1] : null;
     for (let i = 0; i < ch0.length; i++) {
-      const s = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      let s;
+      if (this.captureChannel === 'left') {
+        s = ch0[i];
+      } else if (this.captureChannel === 'right') {
+        s = ch1 ? ch1[i] : ch0[i];
+      } else {
+        s = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      }
       this.hist[this.histWrite] = s;
       this.histWrite = (this.histWrite + 1) % HB;
       this.phase += 1;

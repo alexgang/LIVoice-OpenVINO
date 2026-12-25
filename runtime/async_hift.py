@@ -112,6 +112,7 @@ class AsyncHiFT:
         self.total_frames = 0
         self.total_samples = 0                  # promised (see module doc)
         self.tag = None                         # caller-set label carried to on_done (e.g. WRITE index)
+        self._active_tag = None                 # tag of the block currently executing emit()
         self.affinity = affinity
         self.affinity_mask = parse_affinity(affinity)
         self.affinity_applied = None
@@ -178,8 +179,12 @@ class AsyncHiFT:
                     raise RuntimeError('HiFT tail did not render every committed mel frame '
                                        f'({self.inner.total_samples} != {self.inner.total_frames} x {self.scale})')
                 self.stats['blocks'] += 1
-                if self.emit is not None:
-                    self.emit(pcm)
+                self._active_tag = tag
+                try:
+                    if self.emit is not None:
+                        self.emit(pcm)
+                finally:
+                    self._active_tag = None
                 if self.on_done is not None:
                     self.on_done(tag, t_sub, t_start, t_end, int(pcm.shape[-1]), fin or tail)
             except BaseException as e:          # noqa: BLE001  (re-raised in the caller's thread)

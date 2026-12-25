@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>LIVoice-Simul 延迟画面同传播放器 v1.3.0</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0b1120;
+      color: #e2e8f0;
+      font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+    }
+    #topBar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 6px 12px;
+      background: #111827;
+      border-bottom: 1px solid #1e293b;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 13px;
+      color: #f8fafc;
+      margin-right: 4px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #64748b;
+    }
+    .dot.ok { background: #10b981; }
+    .dot.warn { background: #f59e0b; }
+    .dot.err { background: #ef4444; }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #cbd5e1;
+      font-size: 11px;
+    }
+    .ctrl-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: #cbd5e1;
+    }
+    .ctrl-group label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .ctrl-group input[type="range"] {
+      width: 78px;
+      accent-color: #38bdf8;
+    }
+    .ctrl-group select {
+      max-width: 210px;
+      background: #0f172a;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 5px;
+      padding: 2px 6px;
+      font: inherit;
+    }
+    .spacer { flex: 1; }
+    button {
+      padding: 4px 10px;
+      border-radius: 5px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+      cursor: pointer;
+      font: inherit;
+      font-weight: 600;
+    }
+    button.primary {
+      background: #0284c7;
+      border-color: #0284c7;
+    }
+    button.danger {
+      background: #b91c1c;
+      border-color: #b91c1c;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    #stageWrap {
+      position: relative;
+      flex: 1;
+      min-height: 200px;
+      background: #000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    #cv {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+      display: block;
+    }
+    #bufOverlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(11, 17, 32, 0.86);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 24px;
+      text-align: center;
+      z-index: 15;
+    }
+    #bufOverlay.hidden { display: none; }
+    #bufTitle {
+      font-size: 16px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    #bufDetail {
+      font-size: 12px;
+      color: #94a3b8;
+      max-width: 560px;
+      line-height: 1.5;
+    }
+    .buf-track {
+      width: min(420px, 80vw);
+      height: 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      overflow: hidden;
+    }
+    #bufBar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #0284c7, #38bdf8);
+      transition: width 120ms linear;
+    }
+    #subsBar {
+      position: absolute;
+      left: 50%;
+      bottom: 22px;
+      transform: translateX(-50%);
+      max-width: min(92%, 1100px);
+      min-width: 240px;
+      padding: 8px 18px;
+      border-radius: 8px;
+      background: rgba(2, 6, 23, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      color: #f8fafc;
+      font-size: 20px;
+      line-height: 1.4;
+      text-align: center;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+      pointer-events: none;
+      z-index: 16;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    #subsBar.hidden { display: none; }
+    #hudBar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      padding: 5px 12px;
+      background: #0f172a;
+      border-top: 1px solid #1e293b;
+      font-family: Consolas, "Microsoft YaHei UI", monospace;
+      font-size: 11px;
+      color: #94a3b8;
+      font-variant-numeric: tabular-nums;
+      z-index: 20;
+    }
+    #hudBar b { color: #e2e8f0; font-weight: 600; }
+    #errBar {
+      width: 100%;
+      color: #f87171;
+      font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+      display: none;
+    }
+    #errBar.show { display: block; }
+  </style>
+</head>
+<body>
+  <div id="topBar">
+    <div class="brand">
+      <span id="dot" class="dot"></span>
+      <span>LIVoice-Simul 延迟播放器 v1.3.0</span>
+      <span id="statusBadge" class="badge">初始化中</span>
+    </div>
+    <button id="btnStart" class="primary" style="display:none;">开始捕获并对齐</button>
+    <button id="btnStop" class="danger" disabled>停止</button>
+    <button id="btnFullscreen">全屏</button>
+
+    <div class="ctrl-group">
+      <label><input id="chkBgKeep" type="checkbox" /> BGM 保留</label>
+      <label>原声压低 <input id="rngDuck" type="range" min="-60" max="0" step="1" value="-15" /> <span id="lblDuck">-15 dB</span></label>
+      <label>配音音量 <input id="rngVol" type="range" min="0" max="1.5" step="0.05" value="1.0" /> <span id="lblVol">100%</span></label>
+      <label><input id="chkSubs" type="checkbox" checked /> 字幕</label>
+      <label>配音输出
+        <select id="selSink">
+          <option value="default">系统默认设备</option>
+          <option value="auto">自动（有耳机用耳机）</option>
+        </select>
+      </label>
+    </div>
+    <div class="spacer"></div>
+  </div>
+
+  <div id="stageWrap">
+    <canvas id="cv" width="1280" height="720"></canvas>
+    <div id="bufOverlay">
+      <div id="bufTitle">正在准备延迟画面同传播放器…</div>
+      <div class="buf-track"><div id="bufBar"></div></div>
+      <div id="bufDetail"></div>
+      <button id="btnOverlayStart" class="primary" style="display:none;padding:8px 18px;font-size:13px;">点击选择屏幕/窗口并勾选共享音频</button>
+    </div>
+    <div id="subsBar" class="hidden"></div>
+  </div>
+
+  <div id="hudBar">
+    <span>编解码器 <b id="mCodec">—</b></span>
+    <span>分辨率 <b id="mRes">—</b></span>
+    <span>缓冲队列 <b id="mQueue">0</b></span>
+    <span>编码/解码/绘制 <b id="mEnc">0</b>/<b id="mDec">0</b>/<b id="mDraw">0</b></span>
+    <span>跳过/掉帧 <b id="mDrop">0/0</b></span>
+    <span>延迟 D <b id="mDelay">12.0s</b></span>
+    <span>BGM <b id="mBg">关</b></span>
+    <span>配音偏差 <b id="mSync">—</b></span>
+    <span>倍速 <b id="mRate">1.00×</b></span>
+    <span>引擎 <b id="mEng">Enc — | Thk — | Spc — | HiFT —</b></span>
+    <div id="errBar"></div>
+  </div>
+
+  <script src="bg-scheduler.js"></script>
+  <script src="video-delay.js"></script>
+  <script src="player.js"></script>
+</body>
+</html>
